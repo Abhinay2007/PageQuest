@@ -7,6 +7,9 @@ dist/
 # Environment and secrets — never commit keys
 .env
 .env*.local
+.vercel
+*.tsbuildinfo
+next-env.d.ts
 
 # Docs — committed at end of project, not during the build
 docs/
