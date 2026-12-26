@@ -1,16 +1,18 @@
 import "server-only";
-import { createHash } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  DEFAULT_LANG,
+  langToSarvamCode,
+  languageSpeaker,
+  sarvamCodeToLang,
+  type Lang,
+} from "@/content/languages";
 import { ApiError } from "@/lib/api/errors";
+import { translationCacheKey, ttsCacheKey } from "@/lib/cache/keys";
+import { singleflight } from "@/lib/cache/singleflight";
 import { getSarvamEnv } from "@/lib/env";
 import { BULBUL_MAX_CHARS, BULBUL_MODEL, synthesizeSpeech } from "@/lib/sarvam/bulbul";
-import {
-  MAYURA_MAX_CHARS,
-  MAYURA_MODEL,
-  SARVAM_TRANSLATE_MODEL,
-  TRANSLATE_MAX_CHARS,
-  translateText,
-} from "@/lib/sarvam/translate";
+import { MAYURA_MAX_CHARS, MAYURA_MODEL } from "@/lib/sarvam/translate";
 import { translateConversational } from "@/lib/sarvam/mayura";
 import { throwDbError } from "@/lib/supabase/errors";
 import type { AudioCacheRow } from "@/types/database";
@@ -21,10 +23,6 @@ export type ListenStyle = "formal" | "conversational";
 
 const AUDIO_BUCKET = "audio-cache";
 const SIGNED_URL_TTL_SECONDS = 60 * 60;
-
-function sha256Hex(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
 
 /** Split text into translation chunks no longer than `maxChars`, preferring sentence boundaries. */
 function splitIntoChunks(text: string, maxChars: number): string[] {
@@ -82,74 +80,77 @@ interface TranslationResult {
   cached: boolean;
 }
 
+async function lookupTranslation(supabase: SupabaseClient, hash: string): Promise<string | null> {
+  const { data, error } = await supabase
+    .from("translation_cache")
+    .select("translated_text")
+    .eq("hash", hash)
+    .maybeSingle();
+  throwDbError(error, "load translation cache");
+  return data?.translated_text ? (data.translated_text as string) : null;
+}
+
 async function getOrCreateTranslation(
   supabase: SupabaseClient,
   userId: string,
   input: { text: string; sourceLang: string; targetLang: string; style: ListenStyle },
   now: Date
 ): Promise<TranslationResult> {
-  const modelKey =
-    input.style === "conversational"
-      ? `${MAYURA_MODEL}:modern-colloquial`
-      : SARVAM_TRANSLATE_MODEL;
-  const hash = sha256Hex(
-    JSON.stringify({
-      kind: "translation",
-      v: 1,
-      text: input.text,
-      sourceLang: input.sourceLang,
-      targetLang: input.targetLang,
-      modelKey,
-    })
-  );
+  const mode = input.style === "conversational" ? "modern-colloquial" : "formal";
+  const modelKey = `${MAYURA_MODEL}:${mode}`;
+  const hash = translationCacheKey({
+    text: input.text,
+    sourceLang: input.sourceLang,
+    targetLang: input.targetLang,
+    modelKey,
+  });
 
-  const { data: cachedData, error: cachedError } = await supabase
-    .from("translation_cache")
-    .select("translated_text")
-    .eq("hash", hash)
-    .maybeSingle();
-  throwDbError(cachedError, "load translation cache");
-  if (cachedData?.translated_text) {
-    return { text: cachedData.translated_text as string, hash, cached: true };
+  const cachedText = await lookupTranslation(supabase, hash);
+  if (cachedText) {
+    return { text: cachedText, hash, cached: true };
   }
 
-  const maxChars = input.style === "conversational" ? MAYURA_MAX_CHARS : TRANSLATE_MAX_CHARS;
-  const chunks = splitIntoChunks(input.text, maxChars);
+  const chunks = splitIntoChunks(input.text, MAYURA_MAX_CHARS);
   await consumeAiQuota(supabase, userId, "translate", { amount: chunks.length, now });
 
-  const translatedChunks: string[] = [];
-  for (const chunk of chunks) {
-    const translated =
-      input.style === "conversational"
-        ? await translateConversational(chunk, {
-            sourceLanguageCode: input.sourceLang,
-            targetLanguageCode: input.targetLang,
-            mode: "modern-colloquial",
-          })
-        : await translateText(chunk, {
-            sourceLanguageCode: input.sourceLang,
-            targetLanguageCode: input.targetLang,
-          });
-    translatedChunks.push(translated);
-  }
-  const translatedText = translatedChunks.join(" ").trim();
-  if (!translatedText) {
-    throw new ApiError(502, "TRANSLATION_FAILED", "Translation abhi nahi ho paya.");
-  }
+  const result = await singleflight(`translation:${hash}`, async () => {
+    const repeatedCached = await lookupTranslation(supabase, hash);
+    if (repeatedCached) {
+      return { text: repeatedCached, cached: true };
+    }
 
-  const { error: saveError } = await supabase.from("translation_cache").upsert(
-    {
-      hash,
-      source_lang: input.sourceLang,
-      target_lang: input.targetLang,
-      model: modelKey,
-      translated_text: translatedText,
-    },
-    { onConflict: "hash" }
-  );
-  throwDbError(saveError, "save translation cache");
+    // Mayura handles Indic→Indic and English↔Indian languages cleanly for
+    // every supported language (sarvam-translate:v1 proved unreliable live).
+    const translatedChunks = await Promise.all(
+      chunks.map((chunk) =>
+        translateConversational(chunk, {
+          sourceLanguageCode: input.sourceLang,
+          targetLanguageCode: input.targetLang,
+          mode,
+        })
+      )
+    );
+    const translatedText = translatedChunks.join(" ").trim();
+    if (!translatedText) {
+      throw new ApiError(502, "TRANSLATION_FAILED", "Translation abhi nahi ho paya.");
+    }
 
-  return { text: translatedText, hash, cached: false };
+    const { error: saveError } = await supabase.from("translation_cache").upsert(
+      {
+        hash,
+        source_lang: input.sourceLang,
+        target_lang: input.targetLang,
+        model: modelKey,
+        translated_text: translatedText,
+      },
+      { onConflict: "hash" }
+    );
+    throwDbError(saveError, "save translation cache");
+
+    return { text: translatedText, cached: false };
+  });
+
+  return { text: result.text, hash, cached: result.cached };
 }
 
 export interface SpeechResult {
@@ -160,10 +161,35 @@ export interface SpeechResult {
   cached: boolean;
 }
 
+async function lookupAudioCache(
+  supabase: SupabaseClient,
+  hash: string
+): Promise<AudioCacheRow | null> {
+  const { data, error } = await supabase
+    .from("audio_cache")
+    .select("*")
+    .eq("hash", hash)
+    .maybeSingle();
+  throwDbError(error, "load audio cache");
+  return (data as AudioCacheRow | null) ?? null;
+}
+
+/**
+ * `SARVAM_TTS_SPEAKER` only overrides the Hindi voice (kept for backwards
+ * compatibility). Other languages always use their verified Bulbul speaker so
+ * a Hindi persona is never applied to another language.
+ */
+function speakerForLanguage(lang: Lang): string {
+  if (lang === DEFAULT_LANG) {
+    return getSarvamEnv().SARVAM_TTS_SPEAKER;
+  }
+  return languageSpeaker(lang);
+}
+
 async function getOrCreateSpeech(
   supabase: SupabaseClient,
   userId: string,
-  input: { text: string; languageCode: string },
+  input: { text: string; lang: Lang },
   now: Date
 ): Promise<SpeechResult> {
   const text = input.text.trim();
@@ -174,20 +200,16 @@ async function getOrCreateSpeech(
     throw new ApiError(422, "TEXT_TOO_LONG", "Yeh paragraph narration ke liye bahut lamba hai.");
   }
 
-  const env = getSarvamEnv();
-  const speaker = env.SARVAM_TTS_SPEAKER;
+  const languageCode = langToSarvamCode(input.lang);
+  const speaker = speakerForLanguage(input.lang);
   const codec = "wav" as const;
-  const hash = sha256Hex(
-    JSON.stringify({
-      kind: "tts",
-      v: 1,
-      text,
-      languageCode: input.languageCode,
-      speaker,
-      codec,
-      model: BULBUL_MODEL,
-    })
-  );
+  const hash = ttsCacheKey({
+    text,
+    languageCode,
+    speaker,
+    codec,
+    model: BULBUL_MODEL,
+  });
   const path = `tts/${hash}.${codec}`;
 
   const createSignedUrl = async (): Promise<string | null> => {
@@ -198,61 +220,80 @@ async function getOrCreateSpeech(
     return data.signedUrl;
   };
 
-  const { data: cachedData, error: cachedError } = await supabase
-    .from("audio_cache")
-    .select("*")
-    .eq("hash", hash)
-    .maybeSingle();
-  throwDbError(cachedError, "load audio cache");
-  if (cachedData) {
-    const row = cachedData as AudioCacheRow;
+  const cachedRow = await lookupAudioCache(supabase, hash);
+  if (cachedRow) {
     const url = await createSignedUrl();
     if (url) {
-      return { hash, url, mime: row.mime, charCount: row.char_count, cached: true };
+      return { hash, url, mime: cachedRow.mime, charCount: cachedRow.char_count, cached: true };
     }
   }
 
   await consumeAiQuota(supabase, userId, "tts", { now });
-  const speech = await synthesizeSpeech(text, {
-    languageCode: input.languageCode,
-    outputAudioCodec: codec,
-  });
-  const buffer = Buffer.from(speech.audioBase64, "base64");
+  const generated = await singleflight(`tts:${hash}`, async () => {
+    const repeatedRow = await lookupAudioCache(supabase, hash);
+    if (repeatedRow) {
+      const url = await createSignedUrl();
+      if (url) {
+        return { url, mime: repeatedRow.mime, charCount: repeatedRow.char_count, cached: true };
+      }
+    }
 
-  const { error: uploadError } = await supabase.storage
-    .from(AUDIO_BUCKET)
-    .upload(path, buffer, { contentType: speech.mime, upsert: true });
-  if (uploadError) {
-    console.error("[storage] upload audio:", uploadError.message);
-    throw new ApiError(500, "STORAGE_ERROR", "Audio save nahi ho paya — thodi der baad try karo.");
-  }
-
-  const { error: saveError } = await supabase.from("audio_cache").upsert(
-    {
-      hash,
-      bucket: AUDIO_BUCKET,
-      path,
-      mime: speech.mime,
-      model: BULBUL_MODEL,
+    const speech = await synthesizeSpeech(text, {
+      languageCode,
       speaker,
-      language_code: input.languageCode,
-      char_count: text.length,
-    },
-    { onConflict: "hash" }
-  );
-  throwDbError(saveError, "save audio cache");
+      outputAudioCodec: codec,
+    });
+    const buffer = Buffer.from(speech.audioBase64, "base64");
 
-  const url = await createSignedUrl();
-  if (!url) {
-    throw new ApiError(500, "STORAGE_ERROR", "Audio link nahi ban paya.");
-  }
-  return { hash, url, mime: speech.mime, charCount: text.length, cached: false };
+    const { error: uploadError } = await supabase.storage
+      .from(AUDIO_BUCKET)
+      .upload(path, buffer, { contentType: speech.mime, upsert: true });
+    if (uploadError) {
+      console.error("[storage] upload audio:", uploadError.message);
+      throw new ApiError(500, "STORAGE_ERROR", "Audio save nahi ho paya — thodi der baad try karo.");
+    }
+
+    const { error: saveError } = await supabase.from("audio_cache").upsert(
+      {
+        hash,
+        bucket: AUDIO_BUCKET,
+        path,
+        mime: speech.mime,
+        model: BULBUL_MODEL,
+        speaker,
+        language_code: languageCode,
+        char_count: text.length,
+      },
+      { onConflict: "hash" }
+    );
+    throwDbError(saveError, "save audio cache");
+
+    const url = await createSignedUrl();
+    if (!url) {
+      throw new ApiError(500, "STORAGE_ERROR", "Audio link nahi ban paya.");
+    }
+    return { url, mime: speech.mime, charCount: text.length, cached: false };
+  });
+
+  return { hash, ...generated };
 }
 
 export interface NarrateParagraphInput {
   passageId: string;
   paragraphIndex: number;
   style?: ListenStyle;
+  /** Optional narration language override; defaults to natural language choice. */
+  targetLang?: Lang;
+}
+
+/**
+ * Default narration language: Hindi passages stay Hindi, English passages
+ * keep their existing English→Hindi narration, and every other language is
+ * narrated in its own language unless the caller asks for another target.
+ */
+function defaultNarrationLanguage(sourceLang: Lang): Lang {
+  if (sourceLang === "en") return "hi";
+  return sourceLang;
 }
 
 export async function narrateParagraph(
@@ -267,17 +308,21 @@ export async function narrateParagraph(
     throw new ApiError(404, "PARAGRAPH_NOT_FOUND", "Yeh paragraph nahi mila.");
   }
 
-  if (passage.lang === "hi") {
+  const sourceLang = passage.lang;
+  const targetLang = input.targetLang ?? defaultNarrationLanguage(sourceLang);
+
+  if (targetLang === sourceLang) {
     const audio = await getOrCreateSpeech(
       supabase,
       userId,
-      { text: paragraph, languageCode: "hi-IN" },
+      { text: paragraph, lang: sourceLang },
       now
     );
     return {
       passageId: passage.id,
       paragraphIndex: input.paragraphIndex,
       language: passage.lang,
+      targetLang,
       style: null as ListenStyle | null,
       originalText: paragraph,
       spokenText: paragraph,
@@ -292,13 +337,18 @@ export async function narrateParagraph(
   const translation = await getOrCreateTranslation(
     supabase,
     userId,
-    { text: paragraph, sourceLang: "en-IN", targetLang: "hi-IN", style },
+    {
+      text: paragraph,
+      sourceLang: langToSarvamCode(sourceLang),
+      targetLang: langToSarvamCode(targetLang),
+      style,
+    },
     now
   );
   const audio = await getOrCreateSpeech(
     supabase,
     userId,
-    { text: translation.text, languageCode: "hi-IN" },
+    { text: translation.text, lang: targetLang },
     now
   );
 
@@ -306,6 +356,7 @@ export async function narrateParagraph(
     passageId: passage.id,
     paragraphIndex: input.paragraphIndex,
     language: passage.lang,
+    targetLang,
     style,
     originalText: paragraph,
     spokenText: translation.text,
@@ -326,7 +377,11 @@ export async function speakText(
   if (text.length > 200) {
     throw new ApiError(422, "TEXT_TOO_LONG", "Sirf chhote shabd ya vakya suna sakte hain.");
   }
-  const languageCode = input.languageCode ?? "hi-IN";
-  const audio = await getOrCreateSpeech(supabase, userId, { text, languageCode }, now);
+  const lang = input.languageCode ? sarvamCodeToLang(input.languageCode) : DEFAULT_LANG;
+  if (!lang) {
+    throw new ApiError(422, "INVALID_LANGUAGE", "Yeh bhasha supported nahi hai.");
+  }
+  const languageCode = langToSarvamCode(lang);
+  const audio = await getOrCreateSpeech(supabase, userId, { text, lang }, now);
   return { text, languageCode, audio };
 }

@@ -1,4 +1,4 @@
-import type { Lang } from "@/content/passages";
+import { DEFAULT_LANG, type Lang } from "@/content/languages";
 
 export const CUSTOM_PASSAGE_MIN_CHARS = 100;
 export const CUSTOM_PASSAGE_MAX_CHARS = 50_000;
@@ -62,13 +62,41 @@ export function splitPassageIntoParagraphs(
     .flatMap((line) => splitLongLine(line, maxChars));
 }
 
-/** Detect script-based language: Devanagari majority → Hindi, otherwise English. */
+/**
+ * Script ranges for the supported Indian languages plus Latin/English.
+ * Devanagari cannot distinguish Hindi from Marathi, so Devanagari defaults to
+ * Hindi; callers may pass an explicit `lang` override (e.g. `mr`).
+ */
+const SCRIPT_PATTERNS: ReadonlyArray<{ lang: Lang; pattern: RegExp }> = [
+  { lang: "hi", pattern: /[\u0900-\u097F]/g }, // Devanagari
+  { lang: "bn", pattern: /[\u0980-\u09FF]/g }, // Bengali
+  { lang: "pa", pattern: /[\u0A00-\u0A7F]/g }, // Gurmukhi (Punjabi)
+  { lang: "gu", pattern: /[\u0A80-\u0AFF]/g }, // Gujarati
+  { lang: "od", pattern: /[\u0B00-\u0B7F]/g }, // Odia
+  { lang: "ta", pattern: /[\u0B80-\u0BFF]/g }, // Tamil
+  { lang: "te", pattern: /[\u0C00-\u0C7F]/g }, // Telugu
+  { lang: "kn", pattern: /[\u0C80-\u0CFF]/g }, // Kannada
+  { lang: "ml", pattern: /[\u0D00-\u0D7F]/g }, // Malayalam
+  { lang: "en", pattern: /[A-Za-z]/g }, // Latin (English)
+];
+
+/**
+ * Detect language from the dominant script in the text.
+ * Unknown/no-script text falls back to Hindi; Devanagari text defaults to
+ * Hindi (use the explicit `lang` field for Marathi custom passages).
+ */
 export function detectPassageLanguage(text: string): Lang {
-  const devanagari = (text.match(/[\u0900-\u097F]/g) ?? []).length;
-  const latin = (text.match(/[A-Za-z]/g) ?? []).length;
-  if (latin === 0) return "hi";
-  if (devanagari === 0) return "en";
-  return devanagari >= latin ? "hi" : "en";
+  let bestLang: Lang = DEFAULT_LANG;
+  let bestCount = 0;
+  for (const { lang, pattern } of SCRIPT_PATTERNS) {
+    const count = (text.match(pattern) ?? []).length;
+    // Strictly greater keeps the earlier language on ties (Hindi over English).
+    if (count > bestCount) {
+      bestLang = lang;
+      bestCount = count;
+    }
+  }
+  return bestLang;
 }
 
 /** Rough reading-time estimate (180 words/minute, minimum 1 minute). */

@@ -1,19 +1,21 @@
 import "server-only";
-import { createHash } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Lang } from "@/content/languages";
 import { ApiError } from "@/lib/api/errors";
+import { wordExplanationCacheKey } from "@/lib/cache/keys";
+import { singleflight } from "@/lib/cache/singleflight";
 import { getSarvamEnv } from "@/lib/env";
-import { generateWordExplanation } from "@/lib/sarvam/vocabulary";
+import { generateWordExplanation, type WordExplanation } from "@/lib/sarvam/vocabulary";
 import { throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
 import { consumeAiQuota } from "@/features/ai/server/quota";
-import { requireProfile } from "@/features/profile/server/store";
+import { WORD_MAX_CHARS } from "@/features/vocabulary/constants";
 import { resolvePassageForUser } from "@/features/reading/server/passages";
 
 export interface WordExplanationResult {
   word: string;
   passageId: string;
-  language: "hi" | "en";
+  language: Lang;
   meaning: string;
   example: string;
   cached: boolean;
@@ -28,10 +30,6 @@ export interface SavedWord {
   createdAt: string;
 }
 
-function sha256Hex(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 function cleanWord(raw: string): string {
   const cleaned = raw
     .replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "")
@@ -40,7 +38,7 @@ function cleanWord(raw: string): string {
   if (!cleaned) {
     throw new ApiError(422, "INVALID_WORD", "Sahi shabd chuno.");
   }
-  if (cleaned.length > 100) {
+  if (cleaned.length > WORD_MAX_CHARS) {
     throw new ApiError(422, "INVALID_WORD", "Shabd bahut lamba hai.");
   }
   return cleaned;
@@ -62,13 +60,26 @@ function findWordSentence(paragraphs: string[], word: string): string | null {
   return null;
 }
 
+async function loadCachedExplanation(
+  supabase: SupabaseClient,
+  hash: string
+): Promise<Pick<WordExplanation, "meaning" | "example"> | null> {
+  const { data, error } = await supabase
+    .from("word_cache")
+    .select("meaning, example")
+    .eq("hash", hash)
+    .maybeSingle();
+  throwDbError(error, "load word cache");
+  if (!data?.meaning || !data?.example) return null;
+  return { meaning: data.meaning as string, example: data.example as string };
+}
+
 export async function explainWord(
   supabase: SupabaseClient,
   userId: string,
   input: { word: string; passageId: string },
   now: Date = new Date()
 ): Promise<WordExplanationResult> {
-  await requireProfile(supabase, userId);
   const word = cleanWord(input.word);
   const passage = await resolvePassageForUser(supabase, userId, input.passageId);
   const sentence = findWordSentence(passage.paragraphs, word);
@@ -76,55 +87,56 @@ export async function explainWord(
     throw new ApiError(400, "WORD_NOT_IN_PASSAGE", "Yeh shabd is passage me nahi mila.");
   }
 
-  const hash = sha256Hex(
-    JSON.stringify({
-      kind: "word",
-      v: 1,
-      word: word.toLocaleLowerCase(),
-      passageId: passage.id,
-      language: passage.lang,
-    })
-  );
+  const model = getSarvamEnv().SARVAM_LLM_MODEL;
+  const hash = wordExplanationCacheKey({
+    word,
+    passageId: passage.id,
+    language: passage.lang,
+    model,
+  });
 
-  const { data: cachedData, error: cachedError } = await supabase
-    .from("word_cache")
-    .select("meaning, example")
-    .eq("hash", hash)
-    .maybeSingle();
-  throwDbError(cachedError, "load word cache");
-  if (cachedData?.meaning && cachedData?.example) {
+  const cached = await loadCachedExplanation(supabase, hash);
+  if (cached) {
     return {
       word,
       passageId: passage.id,
       language: passage.lang,
-      meaning: cachedData.meaning as string,
-      example: cachedData.example as string,
+      meaning: cached.meaning,
+      example: cached.example,
       cached: true,
     };
   }
 
   await consumeAiQuota(supabase, userId, "word_explain", { now });
-  const explanation = await generateWordExplanation({
-    word,
-    passageTitle: passage.title,
-    sentence,
-    language: passage.lang,
-  });
-  const model = getSarvamEnv().SARVAM_LLM_MODEL;
-
-  const { error: saveError } = await supabase.from("word_cache").upsert(
-    {
-      hash,
+  let joinedCache = false;
+  const explanation = await singleflight(`word-explain:${hash}`, async () => {
+    // A concurrent request may have populated the cache before this loader started.
+    const again = await loadCachedExplanation(supabase, hash);
+    if (again) {
+      joinedCache = true;
+      return again;
+    }
+    const generated = await generateWordExplanation({
       word,
-      passage_id: passage.id,
+      passageTitle: passage.title,
+      sentence,
       language: passage.lang,
-      meaning: explanation.meaning,
-      example: explanation.example,
-      model,
-    },
-    { onConflict: "hash" }
-  );
-  throwDbError(saveError, "save word cache");
+    });
+    const { error: saveError } = await supabase.from("word_cache").upsert(
+      {
+        hash,
+        word,
+        passage_id: passage.id,
+        language: passage.lang,
+        meaning: generated.meaning,
+        example: generated.example,
+        model,
+      },
+      { onConflict: "hash" }
+    );
+    throwDbError(saveError, "save word cache");
+    return generated;
+  });
 
   return {
     word,
@@ -132,7 +144,7 @@ export async function explainWord(
     language: passage.lang,
     meaning: explanation.meaning,
     example: explanation.example,
-    cached: false,
+    cached: joinedCache,
   };
 }
 

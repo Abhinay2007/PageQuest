@@ -92,7 +92,9 @@ export async function saveProfile(
   userId: string,
   input: { displayName: string; avatar: string }
 ): Promise<ProfilePayload> {
-  const profile = await upsertProfileRow(supabase, userId, input);
-  const summary = await getProgressSummary(supabase, userId);
+  const [profile, summary] = await Promise.all([
+    upsertProfileRow(supabase, userId, input),
+    getProgressSummary(supabase, userId),
+  ]);
   return buildProfilePayload(profile, summary);
 }

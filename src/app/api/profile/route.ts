@@ -1,8 +1,6 @@
 import { z } from "zod";
-import { errorResponse } from "@/lib/api/errors";
-import { requireUserAndBody } from "@/lib/api/request";
+import { defineRoute } from "@/lib/api/route";
 import { AVATAR_IDS, DISPLAY_NAME_MAX_LENGTH } from "@/lib/game";
-import { createAdminClient } from "@/lib/supabase/admin";
 import { saveProfile } from "@/features/profile/server/service";
 
 const profileSchema = z.object({
@@ -15,16 +13,10 @@ const profileSchema = z.object({
   avatar: z.enum(AVATAR_IDS),
 });
 
-export async function POST(request: Request) {
-  try {
-    const { user, body } = await requireUserAndBody(request, profileSchema);
-    const supabase = createAdminClient();
-    const profile = await saveProfile(supabase, user.id, {
-      displayName: body.displayName,
-      avatar: body.avatar,
-    });
-    return Response.json({ profile });
-  } catch (error) {
-    return errorResponse(error);
-  }
-}
+export const POST = defineRoute({ body: profileSchema }, async ({ supabase, user, body }) => {
+  const profile = await saveProfile(supabase, user.id, {
+    displayName: body.displayName,
+    avatar: body.avatar,
+  });
+  return { profile };
+});

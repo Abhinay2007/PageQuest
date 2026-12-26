@@ -13,7 +13,9 @@ export type AiQuotaKind =
   | "feedback"
   | "quests"
   | "word_explain"
-  | "document_parse";
+  | "document_parse"
+  | "dictate"
+  | "embed";
 
 /** Daily per-user AI caps. Cached content never consumes quota. */
 export const AI_DAILY_LIMITS: Record<AiQuotaKind, number> = {
@@ -26,6 +28,8 @@ export const AI_DAILY_LIMITS: Record<AiQuotaKind, number> = {
   quests: 5,
   word_explain: 40,
   document_parse: 5,
+  dictate: 40,
+  embed: 60,
 };
 
 export async function consumeAiQuota(

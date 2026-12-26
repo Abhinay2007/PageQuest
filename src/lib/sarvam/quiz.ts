@@ -1,7 +1,7 @@
 import "server-only";
-import { getSarvamEnv } from "@/lib/env";
-import { sarvamJson } from "./client";
-import type { Lang } from "@/content/passages";
+import { QuizGenerationError } from "@/lib/errors";
+import { languagePromptName, type Lang } from "@/content/languages";
+import { sarvamChat, type ChatMessage } from "./chat";
 import { parseQuizContent, type GeneratedQuiz } from "./quiz-parse";
 
 export {
@@ -12,21 +12,14 @@ export {
   type QuizParseResult,
   type QuizQuestion,
 } from "./quiz-parse";
+export { QuizGenerationError } from "@/lib/errors";
 
-export const CHAT_COMPLETIONS_PATH = "/v2/chat/completions";
 export const QUIZ_PROMPT_VERSION = "v2";
 
 export const MAX_PASSAGE_CHARS_FOR_QUIZ = 6000;
 
-export class QuizGenerationError extends Error {
-  constructor(message: string, options: { cause?: unknown } = {}) {
-    super(message, { cause: options.cause });
-    this.name = "QuizGenerationError";
-  }
-}
-
 function buildPrompt(passageText: string, language: Lang): string {
-  const languageName = language === "hi" ? "Hindi (Devanagari script)" : "English";
+  const languageName = languagePromptName(language);
   return `You are the quiz master for PageQuest, a reading app for Indian students.
 Create exactly 3 multiple-choice comprehension questions based ONLY on the passage below, written in ${languageName}.
 
@@ -53,52 +46,14 @@ ${passageText.slice(0, MAX_PASSAGE_CHARS_FOR_QUIZ)}
 """`;
 }
 
-interface ModelMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
-}
-
-interface QuizCompletionResult {
-  content: string;
-  finishReason: string | null;
-}
-
-async function requestQuizCompletion(
-  messages: ModelMessage[],
-  maxTokens: number
-): Promise<QuizCompletionResult> {
-  const env = getSarvamEnv();
-  const data = await sarvamJson<{
-    choices?: {
-      message?: { content?: string | Array<{ type?: string; text?: string }> };
-      finish_reason?: string | null;
-    }[];
-  }>(
-    CHAT_COMPLETIONS_PATH,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        model: env.SARVAM_LLM_MODEL,
-        messages,
-        temperature: 0.3,
-        max_tokens: maxTokens,
-      }),
-    },
-    { timeoutMs: 45_000, retries: 1 }
-  );
-
-  const rawContent = data.choices?.[0]?.message?.content;
-  const content =
-    typeof rawContent === "string"
-      ? rawContent
-      : Array.isArray(rawContent)
-        ? rawContent.map((part) => part.text ?? "").join("")
-        : "";
-
-  return {
-    content,
-    finishReason: data.choices?.[0]?.finish_reason ?? null,
-  };
+function requestQuizCompletion(messages: ChatMessage[], maxTokens: number) {
+  return sarvamChat({
+    messages,
+    temperature: 0.3,
+    maxTokens,
+    timeoutMs: 45_000,
+    retries: 1,
+  });
 }
 
 /**
@@ -112,12 +67,12 @@ export async function generateQuiz(passageText: string, language: Lang): Promise
     throw new QuizGenerationError("Passage is too short to generate a quiz");
   }
 
-  const systemMessage: ModelMessage = {
+  const systemMessage: ChatMessage = {
     role: "system",
     content:
       "You are a precise quiz generator. Output only valid JSON with no markdown fences or extra text.",
   };
-  const userMessage: ModelMessage = { role: "user", content: buildPrompt(text, language) };
+  const userMessage: ChatMessage = { role: "user", content: buildPrompt(text, language) };
 
   const first = await requestQuizCompletion([systemMessage, userMessage], 1800);
   if (first.content) {

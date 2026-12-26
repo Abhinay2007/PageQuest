@@ -1,9 +1,11 @@
 import "server-only";
 import { ZodError } from "zod";
+import {
+  AiGenerationError,
+  ProviderError,
+  QuizGenerationError,
+} from "@/lib/errors";
 import { MissingEnvError } from "@/lib/env";
-import { AiGenerationError } from "@/lib/sarvam/chat";
-import { SarvamError } from "@/lib/sarvam/client";
-import { QuizGenerationError } from "@/lib/sarvam/quiz";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -18,7 +20,7 @@ export class ApiError extends Error {
 }
 
 function jsonError(status: number, code: string, message: string): Response {
-  return Response.json({ error: message, code }, { status });
+  return Response.json({ error: message, code }, { status, headers: { "Cache-Control": "no-store" } });
 }
 
 /** Next.js internal control-flow errors (prerender bailouts, redirects) must propagate untouched. */
@@ -61,21 +63,21 @@ export function errorResponse(error: unknown): Response {
     return jsonError(502, "AI_GENERATION_FAILED", "AI abhi sahi jawab nahi de paya — thodi der baad try karo.");
   }
 
-  if (error instanceof SarvamError) {
-    if (error.status === 402) {
+  if (error instanceof ProviderError) {
+    if (error.kind === "credits") {
       return jsonError(503, "AI_CREDITS_EXHAUSTED", "Sarvam credits abhi available nahi hain — baad me try karo.");
     }
-    if (error.status === 429) {
+    if (error.kind === "rate_limit") {
       return jsonError(429, "AI_RATE_LIMITED", "AI par abhi bahut requests hain — ek pal me phir try karo.");
     }
-    if (error.status === 403) {
-      console.error("[api] Sarvam auth failed:", error.message);
+    if (error.kind === "auth") {
+      console.error("[api] provider auth failed:", error.message);
       return jsonError(503, "AI_NOT_CONFIGURED", "AI service abhi configure nahi hui hai.");
     }
-    if (error.status === null && /timed out/i.test(error.message)) {
+    if (error.kind === "timeout") {
       return jsonError(504, "AI_TIMEOUT", "AI ne time par jawab nahi diya — phir try karo.");
     }
-    console.error("[api] Sarvam request failed:", error.status, error.code, error.message);
+    console.error("[api] provider request failed:", error.kind, error.status, error.message);
     return jsonError(502, "AI_PROVIDER_ERROR", "AI abhi jawab nahi de paya — thodi der baad try karo.");
   }
 

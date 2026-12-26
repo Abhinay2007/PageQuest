@@ -1,19 +1,22 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { langToSarvamCode } from "@/content/languages";
 import { ApiError } from "@/lib/api/errors";
 import { QUIZ_QUESTION_COUNT } from "@/lib/game";
+import { dictateClip } from "@/lib/sarvam/dictate";
 import { prismDecide } from "@/lib/sarvam/prism";
 import { transcribeAudio } from "@/lib/sarvam/saaras";
 import { generateOpenAnswerFeedback } from "@/lib/sarvam/feedback";
 import { throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
-import type { QuizAttemptRow, QuizBankRow } from "@/types/database";
+import type { QuizAttemptRow } from "@/types/database";
 import { consumeAiQuota } from "@/features/ai/server/quota";
-import {
-  parseStoredQuestions,
-  type StoredAttemptResponses,
-  type StoredOpenAnswer,
-} from "./service";
+import type {
+  StoredAttemptResponses,
+  StoredOpenAnswer,
+  StoredVoiceAnswer,
+} from "@/features/quiz/attempt";
+import { loadQuizRow } from "@/features/quiz/server/quiz-bank";
 
 /** Voice answers below this Prism choice-confidence ask the student to try again. */
 export const PRISM_MIN_VOICE_CONFIDENCE = 0.55;
@@ -49,21 +52,14 @@ async function loadAttemptContext(
     throw new ApiError(409, "ATTEMPT_COMPLETED", "Yeh quiz attempt poora ho chuka hai.");
   }
 
-  const { data: quizData, error: quizError } = await supabase
-    .from("quiz_bank")
-    .select("*")
-    .eq("id", attempt.quiz_id)
-    .maybeSingle();
-  throwDbError(quizError, "load quiz for judging");
-  if (!quizData) {
+  const loaded = await loadQuizRow(supabase, attempt.quiz_id);
+  if (!loaded) {
     throw new ApiError(500, "QUIZ_MISSING", "Quiz abhi available nahi hai.");
   }
-  const quiz = quizData as QuizBankRow;
-  const questions = parseStoredQuestions(quiz.questions);
-  if (!questions) {
+  if (!loaded.questions) {
     throw new ApiError(500, "QUIZ_INVALID", "Quiz abhi available nahi hai.");
   }
-  return { attempt, quiz, question: questions[questionIndex] };
+  return { attempt, quiz: loaded.quiz, question: loaded.questions[questionIndex] };
 }
 
 export interface VoiceAnswerResult {
@@ -86,7 +82,12 @@ export async function judgeVoiceAnswer(
   audio: { blob: Blob; fileName: string },
   now: Date = new Date()
 ): Promise<VoiceAnswerResult> {
-  const { question } = await loadAttemptContext(supabase, userId, attemptId, questionIndex);
+  const { attempt, question } = await loadAttemptContext(
+    supabase,
+    userId,
+    attemptId,
+    questionIndex
+  );
 
   await consumeAiQuota(supabase, userId, "speech", { now });
   const transcription = await transcribeAudio(audio.blob, {
@@ -105,7 +106,7 @@ export async function judgeVoiceAnswer(
       question: question.question,
       options: question.options,
       studentAnswer: transcription.transcript,
-      note: "Judge the student's spoken answer against the given options. The answer may be in Hindi, English or Hinglish. Match meaning, not exact words.",
+      note: "Judge the student's spoken answer against the given options. The answer may be in any Indian language or English, including code-mixed speech (e.g. Hinglish). Match meaning, not exact words.",
     },
     {
       pick: {
@@ -147,15 +148,78 @@ export async function judgeVoiceAnswer(
     };
   }
 
+  const correct = matchedIndex === question.correctIndex;
+  const current = (attempt.responses ?? {}) as StoredAttemptResponses;
+  const voiceAnswers: Record<string, StoredVoiceAnswer> = {
+    ...(current.voiceAnswers ?? {}),
+    [String(questionIndex)]: {
+      transcript: transcription.transcript,
+      matchedIndex,
+      correct,
+      confidence: pick.confidence,
+    },
+  };
+  const responses: StoredAttemptResponses = { ...current, voiceAnswers };
+  if (responses.openAnswers) {
+    const openCopy = { ...responses.openAnswers };
+    delete openCopy[String(questionIndex)];
+    responses.openAnswers = openCopy;
+  }
+  const { error: updateError } = await supabase
+    .from("quiz_attempts")
+    .update({ responses })
+    .eq("id", attempt.id)
+    .eq("user_id", userId);
+  throwDbError(updateError, "save voice answer");
+
   return {
     questionIndex,
     transcript: transcription.transcript,
     needsRetry: false,
     matchedIndex,
-    correct: matchedIndex === question.correctIndex,
+    correct,
     confidence: pick.confidence,
     correctProbability: correctAnswer.noul,
     message: null,
+  };
+}
+
+export interface DictatedOpenAnswerResult {
+  questionIndex: number;
+  text: string;
+  transcript: string;
+  languageCode: string | null;
+  degraded: string | null;
+}
+
+/**
+ * Sarvam Dictate cleans a spoken open answer into text the student can edit and
+ * then submit to `POST .../open-answer`. No judgment or XP is applied here.
+ */
+export async function dictateOpenAnswer(
+  supabase: SupabaseClient,
+  userId: string,
+  attemptId: string,
+  questionIndex: number,
+  audio: { blob: Blob; fileName: string },
+  now: Date = new Date()
+): Promise<DictatedOpenAnswerResult> {
+  const { quiz } = await loadAttemptContext(supabase, userId, attemptId, questionIndex);
+
+  await consumeAiQuota(supabase, userId, "dictate", { now });
+  const dictated = await dictateClip(audio.blob, {
+    fileName: audio.fileName,
+    languageCode: langToSarvamCode(quiz.language),
+    mode: "codemix",
+    stylePreset: "clean",
+  });
+
+  return {
+    questionIndex,
+    text: dictated.text,
+    transcript: dictated.transcript,
+    languageCode: dictated.languageCode ?? langToSarvamCode(quiz.language),
+    degraded: dictated.degraded,
   };
 }
 
@@ -195,7 +259,7 @@ export async function judgeOpenAnswer(
       question: question.question,
       rubric: question.rubric,
       studentAnswer: trimmed,
-      note: "Judge whether the student's written answer conveys the key idea in the rubric. Accept Hindi, English or Hinglish and different wording.",
+      note: "Judge whether the student's written answer conveys the key idea in the rubric. Accept any Indian language or English, including code-mixed answers and different wording.",
     },
     {
       correct: {
@@ -253,9 +317,15 @@ export async function judgeOpenAnswer(
     ...(current.openAnswers ?? {}),
     [String(questionIndex)]: { answer: trimmed, correct, confidence },
   };
+  const responses: StoredAttemptResponses = { ...current, openAnswers };
+  if (responses.voiceAnswers) {
+    const voiceCopy = { ...responses.voiceAnswers };
+    delete voiceCopy[String(questionIndex)];
+    responses.voiceAnswers = voiceCopy;
+  }
   const { error: updateError } = await supabase
     .from("quiz_attempts")
-    .update({ responses: { ...current, openAnswers } })
+    .update({ responses })
     .eq("id", attempt.id)
     .eq("user_id", userId);
   throwDbError(updateError, "save open answer");

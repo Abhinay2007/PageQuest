@@ -1,19 +1,13 @@
-import { errorResponse } from "@/lib/api/errors";
-import { requireUser } from "@/lib/api/request";
-import { createAdminClient } from "@/lib/supabase/admin";
+import { z } from "zod";
+import { defineRoute } from "@/lib/api/route";
 import { getChallenge } from "@/features/duels/server/service";
 
-export async function GET(
-  request: Request,
-  context: { params: Promise<{ code: string }> }
-) {
-  try {
-    const { code } = await context.params;
-    const user = await requireUser(request);
-    const supabase = createAdminClient();
-    const challenge = await getChallenge(supabase, user.id, code);
-    return Response.json({ challenge });
-  } catch (error) {
-    return errorResponse(error);
+const paramsSchema = z.object({ code: z.string() });
+
+export const GET = defineRoute(
+  { params: paramsSchema },
+  async ({ supabase, user, params }) => {
+    const challenge = await getChallenge(supabase, user.id, params.code);
+    return { challenge };
   }
-}
+);

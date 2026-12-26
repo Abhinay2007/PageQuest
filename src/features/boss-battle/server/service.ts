@@ -1,112 +1,32 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Lang } from "@/content/languages";
 import { ApiError } from "@/lib/api/errors";
-import { dayKeyAt, QUIZ_QUESTION_COUNT, quizXpAward, weekKeyAt } from "@/lib/game";
-import { getSarvamEnv } from "@/lib/env";
-import {
-  generateQuiz,
-  QUIZ_PROMPT_VERSION,
-  quizQuestionSchema,
-  type QuizQuestion,
-} from "@/lib/sarvam/quiz";
+import { dayKeyAt, QUIZ_QUESTION_COUNT, weekKeyAt } from "@/lib/game";
 import { isUniqueViolation, throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
-import type { QuizAttemptRow, QuizBankRow } from "@/types/database";
-import { consumeAiQuota } from "@/features/ai/server/quota";
-import { requireProfile } from "@/features/profile/server/store";
+import type { QuizAttemptRow } from "@/types/database";
+import { getProgressSummary, type ProgressSummary } from "@/features/progress/server/service";
+import { resolvePassageForUser } from "@/features/reading/server/passages";
 import {
-  awardXp,
-  getProgressSummary,
-  type ProgressSummary,
-} from "@/features/progress/server/service";
-import { resolvePassageForUser, type ResolvedPassage } from "@/features/reading/server/passages";
-import type { QuizFeedbackItem } from "@/features/boss-battle/scoring";
+  AttemptResponseError,
+  scoreAttemptResponses,
+  type QuizFeedbackItem,
+  type StoredAttemptResponses,
+} from "@/features/quiz/attempt";
+import { toPublicQuestions, type PublicQuizQuestion } from "@/features/quiz/questions";
+import { getOrCreateQuiz, loadQuizRow } from "@/features/quiz/server/quiz-bank";
+import { grantQuizXp } from "@/features/rewards/server/grants";
 
-export type { QuizFeedbackItem } from "@/features/boss-battle/scoring";
-
-export interface StoredQuiz {
-  id: string;
-  questions: QuizQuestion[];
-  cached: boolean;
-}
-
-export function parseStoredQuestions(value: unknown): QuizQuestion[] | null {
-  if (!Array.isArray(value)) return null;
-  const results: QuizQuestion[] = [];
-  for (const item of value) {
-    const parsed = quizQuestionSchema.safeParse(item);
-    if (!parsed.success) return null;
-    results.push(parsed.data);
-  }
-  if (results.length !== QUIZ_QUESTION_COUNT) return null;
-  return results;
-}
-
-async function getOrCreateQuiz(
-  supabase: SupabaseClient,
-  userId: string,
-  passage: ResolvedPassage,
-  now: Date
-): Promise<StoredQuiz> {
-  const { data: cachedData, error: cachedError } = await supabase
-    .from("quiz_bank")
-    .select("*")
-    .eq("passage_id", passage.id)
-    .eq("language", passage.lang)
-    .eq("prompt_version", QUIZ_PROMPT_VERSION)
-    .maybeSingle();
-  throwDbError(cachedError, "load quiz bank");
-
-  if (cachedData) {
-    const row = cachedData as QuizBankRow;
-    const questions = parseStoredQuestions(row.questions);
-    if (questions) {
-      return { id: row.id, questions, cached: true };
-    }
-    console.error("[quiz] cached quiz failed validation; regenerating", row.id);
-  }
-
-  await consumeAiQuota(supabase, userId, "quiz_generate", { now });
-  const generated = await generateQuiz(passage.paragraphs.join("\n\n"), passage.lang);
-  const env = getSarvamEnv();
-
-  const { data: savedData, error: saveError } = await supabase
-    .from("quiz_bank")
-    .upsert(
-      {
-        passage_id: passage.id,
-        language: passage.lang,
-        prompt_version: QUIZ_PROMPT_VERSION,
-        model: env.SARVAM_LLM_MODEL,
-        questions: generated.questions,
-      },
-      { onConflict: "passage_id,language,prompt_version" }
-    )
-    .select("*")
-    .single();
-  throwDbError(saveError, "save quiz bank");
-  if (!savedData) {
-    throw new ApiError(500, "DATABASE_ERROR", "Quiz save nahi ho paya.");
-  }
-
-  return {
-    id: (savedData as QuizBankRow).id,
-    questions: generated.questions,
-    cached: false,
-  };
-}
-
-export interface PublicQuizQuestion {
-  index: number;
-  question: string;
-  options: string[];
-}
+export type { QuizFeedbackItem } from "@/features/quiz/attempt";
+export type { StoredAttemptResponses } from "@/features/quiz/attempt";
+export type { PublicQuizQuestion } from "@/features/quiz/questions";
 
 export interface StartQuizResult {
   attemptId: string;
   quizId: string;
   passageId: string;
-  language: "hi" | "en";
+  language: Lang;
   title: string;
   questions: PublicQuizQuestion[];
   startedAt: string;
@@ -119,7 +39,6 @@ export async function startQuizAttempt(
   passageId: string,
   now: Date = new Date()
 ): Promise<StartQuizResult> {
-  await requireProfile(supabase, userId);
   const passage = await resolvePassageForUser(supabase, userId, passageId);
   const quiz = await getOrCreateQuiz(supabase, userId, passage, now);
 
@@ -171,26 +90,10 @@ export async function startQuizAttempt(
     passageId: passage.id,
     language: passage.lang,
     title: passage.title,
-    questions: quiz.questions.map((question, index) => ({
-      index,
-      question: question.question,
-      options: question.options,
-    })),
+    questions: toPublicQuestions(quiz.questions),
     startedAt: attempt.started_at,
     quizCached: quiz.cached,
   };
-}
-
-export interface StoredOpenAnswer {
-  answer: string;
-  correct: boolean;
-  confidence: number;
-}
-
-export interface StoredAttemptResponses {
-  answers?: (number | null)[];
-  feedback?: QuizFeedbackItem[];
-  openAnswers?: Record<string, StoredOpenAnswer>;
 }
 
 export interface SubmitQuizResult {
@@ -233,21 +136,6 @@ export async function submitQuizAttempt(
     throw new ApiError(404, "ATTEMPT_NOT_FOUND", "Yeh quiz attempt nahi mila.");
   }
   const attempt = attemptData as QuizAttemptRow;
-
-  const { data: quizData, error: quizError } = await supabase
-    .from("quiz_bank")
-    .select("*")
-    .eq("id", attempt.quiz_id)
-    .maybeSingle();
-  throwDbError(quizError, "load quiz for attempt");
-  if (!quizData) {
-    throw new ApiError(500, "QUIZ_MISSING", "Quiz abhi available nahi hai.");
-  }
-  const questions = parseStoredQuestions((quizData as QuizBankRow).questions);
-  if (!questions) {
-    throw new ApiError(500, "QUIZ_INVALID", "Quiz abhi available nahi hai.");
-  }
-
   const stored = (attempt.responses ?? {}) as StoredAttemptResponses;
 
   if (attempt.status === "completed") {
@@ -270,53 +158,43 @@ export async function submitQuizAttempt(
     };
   }
 
-  const openAnswers = stored.openAnswers ?? {};
-  const feedback: QuizFeedbackItem[] = questions.map((question, index) => {
-    const selected = answers[index];
-    if (selected !== null) {
-      if (!Number.isInteger(selected) || selected < 0 || selected >= question.options.length) {
-        throw new ApiError(400, "INVALID_ANSWERS", "Kisi jawab ka option sahi nahi hai.");
+  const loaded = await loadQuizRow(supabase, attempt.quiz_id);
+  if (!loaded) {
+    throw new ApiError(500, "QUIZ_MISSING", "Quiz abhi available nahi hai.");
+  }
+  const questions = loaded.questions;
+  if (!questions) {
+    throw new ApiError(500, "QUIZ_INVALID", "Quiz abhi available nahi hai.");
+  }
+
+  let feedback: QuizFeedbackItem[];
+  let score: number;
+  try {
+    const scored = scoreAttemptResponses(questions, answers, stored);
+    feedback = scored.feedback;
+    score = scored.score;
+  } catch (error) {
+    if (error instanceof AttemptResponseError) {
+      if (error.reason === "missing") {
+        throw new ApiError(400, "MISSING_ANSWER", "Har sawal ka jawab do.");
       }
-      return {
-        index,
-        selectedIndex: selected,
-        correctIndex: question.correctIndex,
-        correct: selected === question.correctIndex,
-        explanation: question.explanation,
-      };
+      throw new ApiError(400, "INVALID_ANSWERS", "Kisi jawab ka option sahi nahi hai.");
     }
-    const open = openAnswers[String(index)];
-    if (!open) {
-      throw new ApiError(400, "MISSING_ANSWER", "Har sawal ka jawab do.");
-    }
-    return {
-      index,
-      selectedIndex: null,
-      correctIndex: question.correctIndex,
-      correct: Boolean(open.correct),
-      explanation: question.explanation,
-    };
-  });
-  const score = feedback.filter((item) => item.correct).length;
+    throw error;
+  }
 
   const dayKey = dayKeyAt(now);
   const weekKey = weekKeyAt(now);
-  const requestedPoints = quizXpAward(score);
-  const award =
-    requestedPoints > 0
-      ? await awardXp(supabase, {
-          userId,
-          kind: "quiz",
-          points: requestedPoints,
-          passageId: attempt.passage_id,
-          dayKey,
-          weekKey,
-          refKey: `quiz:${attempt.passage_id}:${dayKey}`,
-          metadata: { attemptId: attempt.id, score },
-        })
-      : { awarded: 0, duplicate: false };
+  const award = await grantQuizXp(supabase, {
+    userId,
+    passageId: attempt.passage_id,
+    score,
+    dayKey,
+    weekKey,
+    metadata: { attemptId: attempt.id },
+  });
 
-  const responses: StoredAttemptResponses = { answers, feedback, openAnswers };
+  const responses: StoredAttemptResponses = { ...stored, answers, feedback };
   const { error: updateError } = await supabase
     .from("quiz_attempts")
     .update({

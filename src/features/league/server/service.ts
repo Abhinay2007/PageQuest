@@ -33,20 +33,13 @@ export async function getWeeklyLeague(
   const weekStart = weekStartInstant(weekKey);
   const weekEnd = weekEndInstant(weekKey);
 
-  const [boardResult, rankResult] = await Promise.all([
-    supabase.rpc("get_weekly_leaderboard", {
-      p_week_key: weekKey,
-      p_limit: LEADERBOARD_LIMIT,
-    }),
-    supabase.rpc("get_user_weekly_rank", {
-      p_user_id: userId,
-      p_week_key: weekKey,
-    }),
-  ]);
-  throwDbError(boardResult.error, "load weekly leaderboard");
-  throwDbError(rankResult.error, "load user weekly rank");
+  const { data: boardData, error: boardError } = await supabase.rpc("get_weekly_leaderboard", {
+    p_week_key: weekKey,
+    p_limit: LEADERBOARD_LIMIT,
+  });
+  throwDbError(boardError, "load weekly leaderboard");
 
-  const boardRows = (Array.isArray(boardResult.data) ? boardResult.data : []) as WeeklyLeaderboardRow[];
+  const boardRows = (Array.isArray(boardData) ? boardData : []) as WeeklyLeaderboardRow[];
   const leaderboard: LeagueEntry[] = boardRows.map((row) => ({
     rank: Number(row.rank),
     userId: row.user_id,
@@ -56,11 +49,25 @@ export async function getWeeklyLeague(
     isMe: row.user_id === userId,
   }));
 
-  const rankRows = (Array.isArray(rankResult.data) ? rankResult.data : []) as WeeklyRankRow[];
-  const myRow = rankRows[0];
-  const me = myRow
-    ? { rank: Number(myRow.rank), weeklyXp: Number(myRow.weekly_xp) }
-    : { rank: null, weeklyXp: 0 };
+  const myEntry = leaderboard.find((entry) => entry.isMe);
+  let me: LeaguePayload["me"];
+  if (myEntry) {
+    me = { rank: myEntry.rank, weeklyXp: myEntry.weeklyXp };
+  } else if (boardRows.length < LEADERBOARD_LIMIT) {
+    // The whole leaderboard fits; the user has no weekly XP row.
+    me = { rank: null, weeklyXp: 0 };
+  } else {
+    const { data: rankData, error: rankError } = await supabase.rpc("get_user_weekly_rank", {
+      p_user_id: userId,
+      p_week_key: weekKey,
+    });
+    throwDbError(rankError, "load user weekly rank");
+    const rankRows = (Array.isArray(rankData) ? rankData : []) as WeeklyRankRow[];
+    const myRow = rankRows[0];
+    me = myRow
+      ? { rank: Number(myRow.rank), weeklyXp: Number(myRow.weekly_xp) }
+      : { rank: null, weeklyXp: 0 };
+  }
 
   return {
     weekKey,

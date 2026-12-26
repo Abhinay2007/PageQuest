@@ -1,3 +1,5 @@
+import type { Lang } from "@/content/languages";
+
 export type XpEventKind = "minutes" | "finish" | "quiz" | "quest";
 
 export interface ProfileRow {
@@ -35,7 +37,7 @@ export interface PassageCompletionRow {
 export interface QuizBankRow {
   id: string;
   passage_id: string;
-  language: "hi" | "en";
+  language: Lang;
   prompt_version: string;
   model: string;
   questions: unknown;
@@ -71,7 +73,7 @@ export interface CustomPassageRow {
   id: string;
   user_id: string;
   title: string;
-  lang: "hi" | "en";
+  lang: Lang;
   source: "paste" | "photo";
   paragraphs: unknown;
   created_at: string;
@@ -82,6 +84,26 @@ export interface QuestRow {
   day_key: string;
   quests: unknown;
   model: string;
+  created_at: string;
+}
+
+export interface DocumentParseJobRow {
+  job_id: string;
+  user_id: string;
+  title: string;
+  lang: Lang;
+  status: "pending" | "running" | "completed" | "partially_completed" | "failed" | "rejected";
+  passage_id: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PassageEmbeddingRow {
+  passage_id: string;
+  model: string;
+  content_hash: string;
+  embedding: unknown;
   created_at: string;
 }
 

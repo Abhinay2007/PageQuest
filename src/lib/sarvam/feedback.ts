@@ -1,5 +1,6 @@
 import "server-only";
-import type { Lang } from "@/content/passages";
+import { languageInfo, type Lang } from "@/content/languages";
+import { AiGenerationError } from "@/lib/errors";
 import { sarvamChat } from "./chat";
 
 export interface OpenAnswerFeedbackInput {
@@ -11,12 +12,16 @@ export interface OpenAnswerFeedbackInput {
   language: Lang;
 }
 
-/** One short Hinglish coach sentence from 105B after an open answer is judged. */
+function feedbackLanguage(language: Lang): string {
+  if (language === "hi") return "Hinglish (Roman Hindi mixed with simple English)";
+  if (language === "en") return "simple Hinglish (Roman Hindi mixed with English)";
+  const info = languageInfo(language);
+  return `simple ${info.englishName} (${info.script} script), friendly and conversational`;
+}
+
+/** One short coach sentence from 105B after an open answer is judged. */
 export async function generateOpenAnswerFeedback(input: OpenAnswerFeedbackInput): Promise<string> {
-  const style =
-    input.language === "hi"
-      ? "Hinglish (Roman Hindi mixed with simple English)"
-      : "simple Hinglish (Roman Hindi mixed with English)";
+  const style = feedbackLanguage(input.language);
 
   const result = await sarvamChat({
     messages: [
@@ -50,7 +55,7 @@ Write one friendly feedback sentence in ${style} (max 30 words). ${
     .replace(/^["'“”]+|["'“”]+$/g, "")
     .trim();
   if (!text) {
-    throw new Error("Model returned empty feedback");
+    throw new AiGenerationError("Model returned empty feedback");
   }
   return text;
 }

@@ -1,21 +1,13 @@
-import { errorResponse } from "@/lib/api/errors";
-import { requireUser } from "@/lib/api/request";
-import { createAdminClient } from "@/lib/supabase/admin";
-import { requireProfile } from "@/features/profile/server/store";
+import { z } from "zod";
+import { defineRoute } from "@/lib/api/route";
 import { resolvePassageForUser } from "@/features/reading/server/passages";
 
-export async function GET(
-  request: Request,
-  context: { params: Promise<{ passageId: string }> }
-) {
-  try {
-    const { passageId } = await context.params;
-    const user = await requireUser(request);
-    const supabase = createAdminClient();
-    await requireProfile(supabase, user.id);
-    const passage = await resolvePassageForUser(supabase, user.id, passageId);
-    return Response.json({ passage });
-  } catch (error) {
-    return errorResponse(error);
+const paramsSchema = z.object({ passageId: z.string() });
+
+export const GET = defineRoute(
+  { auth: "profile", params: paramsSchema },
+  async ({ supabase, user, params }) => {
+    const passage = await resolvePassageForUser(supabase, user.id, params.passageId);
+    return { passage };
   }
-}
+);

@@ -1,9 +1,5 @@
-export class AiGenerationError extends Error {
-  constructor(message: string, options: { cause?: unknown } = {}) {
-    super(message, { cause: options.cause });
-    this.name = "AiGenerationError";
-  }
-}
+export { AiGenerationError } from "@/lib/errors";
+import { AiGenerationError } from "@/lib/errors";
 
 /** Extract the JSON object from model text (tolerates fences/prose around it). */
 export function extractJsonFromContent(content: string): unknown {

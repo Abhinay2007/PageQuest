@@ -9,6 +9,7 @@ import {
   weekEndInstant,
   weekKeyAt,
   weekStartInstant,
+  XP_RULES,
 } from "@/lib/game";
 import {
   generateDailyQuests,
@@ -19,12 +20,13 @@ import {
   type QuestType,
 } from "@/lib/sarvam/quests";
 import { throwDbError } from "@/lib/supabase/errors";
-import type { QuestRow } from "@/types/database";
+import type { ProfileRow, QuestRow } from "@/types/database";
 import { consumeAiQuota } from "@/features/ai/server/quota";
-import { requireProfile } from "@/features/profile/server/store";
-import { awardXp, getProgressSummary, type ProgressSummary } from "@/features/progress/server/service";
+import { getProgressSummary, type ProgressSummary } from "@/features/progress/server/service";
+import { rewardRefKeys } from "@/features/rewards/keys";
+import { grantQuestXp } from "@/features/rewards/server/grants";
 
-export const QUEST_REWARD_XP = 50;
+export const QUEST_REWARD_XP = XP_RULES.dailyQuest;
 
 export interface QuestWithProgress extends QuestDefinition {
   unit: string;
@@ -49,9 +51,9 @@ function parseStoredQuestSet(value: unknown): QuestDefinition[] | null {
 async function loadQuestContext(
   supabase: SupabaseClient,
   userId: string,
+  profile: ProfileRow,
   now: Date
 ): Promise<QuestGenerationContext> {
-  const profile = await requireProfile(supabase, userId);
   const dayKey = dayKeyAt(now);
   const weekKey = weekKeyAt(now);
   const dayStart = dayStartInstant(dayKey).toISOString();
@@ -131,6 +133,7 @@ async function loadQuestContext(
 async function getOrGenerateQuestDefinitions(
   supabase: SupabaseClient,
   userId: string,
+  profile: ProfileRow,
   dayKey: string,
   now: Date
 ): Promise<{ quests: QuestDefinition[]; model: string; generated: boolean }> {
@@ -151,7 +154,7 @@ async function getOrGenerateQuestDefinitions(
     console.error("[quests] cached quests failed validation; regenerating", userId, dayKey);
   }
 
-  const context = await loadQuestContext(supabase, userId, now);
+  const context = await loadQuestContext(supabase, userId, profile, now);
   await consumeAiQuota(supabase, userId, "quests", { now });
   const set = await generateDailyQuests(context);
   const model = getSarvamEnv().SARVAM_LLM_MODEL;
@@ -248,7 +251,7 @@ async function evaluateQuests(
       rewardXp: QUEST_REWARD_XP,
       progress: Math.min(rawProgress, quest.target),
       completed: rawProgress >= quest.target,
-      rewarded: rewardRefs.has(`quest:${dayKey}:${quest.id}`),
+      rewarded: rewardRefs.has(rewardRefKeys.dailyQuest(dayKey, quest.id)),
     };
   });
 }
@@ -256,13 +259,14 @@ async function evaluateQuests(
 export async function getDailyQuests(
   supabase: SupabaseClient,
   userId: string,
+  profile: ProfileRow,
   now: Date = new Date()
 ): Promise<DailyQuestsResult> {
-  await requireProfile(supabase, userId);
   const dayKey = dayKeyAt(now);
   const { quests, model, generated } = await getOrGenerateQuestDefinitions(
     supabase,
     userId,
+    profile,
     dayKey,
     now
   );
@@ -279,14 +283,15 @@ export interface ClaimQuestsResult extends DailyQuestsResult {
 export async function claimDailyQuests(
   supabase: SupabaseClient,
   userId: string,
+  profile: ProfileRow,
   now: Date = new Date()
 ): Promise<ClaimQuestsResult> {
-  await requireProfile(supabase, userId);
   const dayKey = dayKeyAt(now);
   const weekKey = weekKeyAt(now);
   const { quests, model, generated } = await getOrGenerateQuestDefinitions(
     supabase,
     userId,
+    profile,
     dayKey,
     now
   );
@@ -294,26 +299,29 @@ export async function claimDailyQuests(
 
   let xpAwarded = 0;
   let claimedCount = 0;
+  const rewardedNow = new Set<string>();
   for (const quest of before) {
     if (!quest.completed || quest.rewarded) continue;
-    const award = await awardXp(supabase, {
+    const award = await grantQuestXp(supabase, {
       userId,
-      kind: "quest",
-      points: QUEST_REWARD_XP,
-      passageId: null,
+      questId: quest.id,
+      questType: quest.type,
       dayKey,
       weekKey,
-      refKey: `quest:${dayKey}:${quest.id}`,
-      metadata: { questId: quest.id, type: quest.type },
     });
     if (award.awarded > 0) {
       xpAwarded += award.awarded;
       claimedCount += 1;
     }
+    if (award.awarded > 0 || award.duplicate) {
+      rewardedNow.add(quest.id);
+    }
   }
 
-  // Re-evaluate so `rewarded` flags reflect the fresh XP ledger.
-  const after = await evaluateQuests(supabase, userId, dayKey, quests);
+  // Reflect freshly awarded quests without re-querying every quest metric.
+  const after = before.map((quest) =>
+    rewardedNow.has(quest.id) ? { ...quest, rewarded: true } : quest
+  );
   const progress = await getProgressSummary(supabase, userId, now);
   return { dayKey, model, generated, quests: after, xpAwarded, claimedCount, progress };
 }

@@ -1,4 +1,6 @@
-export type Lang = "hi" | "en";
+import { PANCH_01_TRANSLATIONS } from "./panch-01-translations";
+import type { Lang } from "./languages";
+export type { Lang } from "./languages";
 
 export interface Passage {
   id: string;
@@ -46,7 +48,7 @@ export const BOOKS: Book[] = [
   }
 ];
 
-export const PASSAGES: Passage[] = [
+const CURATED_PASSAGES: Passage[] = [
   {
     "id": "panch-01",
     "bookId": "panchatantra",
@@ -192,6 +194,8 @@ export const PASSAGES: Passage[] = [
     "funFact": "कबीर के दोहे पाँच सौ साल से ज़्यादा समय से बोले-पढ़े जा रहे हैं — और आज भी भारतीय स्कूलों की किताबों में शामिल हैं!"
   }
 ];
+
+export const PASSAGES: Passage[] = [...CURATED_PASSAGES, ...PANCH_01_TRANSLATIONS];
 
 export function bookById(id: string): Book | undefined {
   return BOOKS.find((b) => b.id === id);

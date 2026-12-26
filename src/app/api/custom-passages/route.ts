@@ -1,8 +1,6 @@
 import { z } from "zod";
-import { errorResponse } from "@/lib/api/errors";
-import { requireUser, requireUserAndBody } from "@/lib/api/request";
-import { createAdminClient } from "@/lib/supabase/admin";
-import { requireProfile } from "@/features/profile/server/store";
+import { LANG_CODES } from "@/content/languages";
+import { defineRoute } from "@/lib/api/route";
 import {
   createCustomPassage,
   listCustomPassages,
@@ -22,28 +20,18 @@ const createSchema = z.object({
     .string()
     .min(1, "Text paste karo.")
     .max(CUSTOM_PASSAGE_MAX_CHARS + 10_000, "Text bahut lamba hai."),
-  lang: z.enum(["hi", "en"]).optional(),
+  lang: z.enum(LANG_CODES).optional(),
 });
 
-export async function GET(request: Request) {
-  try {
-    const user = await requireUser(request);
-    const supabase = createAdminClient();
-    await requireProfile(supabase, user.id);
-    const passages = await listCustomPassages(supabase, user.id);
-    return Response.json({ passages });
-  } catch (error) {
-    return errorResponse(error);
-  }
-}
+export const GET = defineRoute({ auth: "profile" }, async ({ supabase, user }) => {
+  const passages = await listCustomPassages(supabase, user.id);
+  return { passages };
+});
 
-export async function POST(request: Request) {
-  try {
-    const { user, body } = await requireUserAndBody(request, createSchema);
-    const supabase = createAdminClient();
+export const POST = defineRoute(
+  { auth: "profile", body: createSchema, status: 201 },
+  async ({ supabase, user, body }) => {
     const passage = await createCustomPassage(supabase, user.id, body);
-    return Response.json({ passage }, { status: 201 });
-  } catch (error) {
-    return errorResponse(error);
+    return { passage };
   }
-}
+);

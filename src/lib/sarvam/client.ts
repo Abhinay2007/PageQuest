@@ -1,20 +1,33 @@
 import "server-only";
+import {
+  ProviderError,
+  classifyProviderStatus,
+  type ProviderFailureKind,
+} from "@/lib/errors";
 import { getSarvamEnv } from "@/lib/env";
 
 export const SARVAM_BASE_URL = "https://api.sarvam.ai";
 
-export class SarvamError extends Error {
-  readonly status: number | null;
+export class SarvamError extends ProviderError {
   readonly code: string | null;
   readonly requestId: string | null;
 
   constructor(
     message: string,
-    options: { status?: number | null; code?: string | null; requestId?: string | null; cause?: unknown } = {}
+    options: {
+      status?: number | null;
+      kind?: ProviderFailureKind;
+      code?: string | null;
+      requestId?: string | null;
+      cause?: unknown;
+    } = {}
   ) {
-    super(message, { cause: options.cause });
+    super(message, {
+      status: options.status,
+      kind: options.kind ?? classifyProviderStatus(options.status),
+      cause: options.cause,
+    });
     this.name = "SarvamError";
-    this.status = options.status ?? null;
     this.code = options.code ?? null;
     this.requestId = options.requestId ?? null;
   }
@@ -108,14 +121,17 @@ export async function sarvamRequest(
     } catch (error) {
       if (error instanceof SarvamError) throw error;
 
-      const message =
-        error instanceof Error && error.name === "TimeoutError"
-          ? `Sarvam request timed out after ${timeoutMs}ms`
-          : error instanceof Error
-            ? error.message
-            : "Unknown Sarvam network error";
+      const timedOut = error instanceof Error && error.name === "TimeoutError";
+      const message = timedOut
+        ? `Sarvam request timed out after ${timeoutMs}ms`
+        : error instanceof Error
+          ? error.message
+          : "Unknown Sarvam network error";
 
-      lastError = new SarvamError(message, { cause: error });
+      lastError = new SarvamError(message, {
+        kind: timedOut ? "timeout" : "network",
+        cause: error,
+      });
 
       if (attempt < retries) {
         await sleep(400 * 2 ** attempt);
@@ -137,6 +153,9 @@ export async function sarvamJson<T>(
   try {
     return (await res.json()) as T;
   } catch (error) {
-    throw new SarvamError("Sarvam returned a non-JSON response", { cause: error });
+    throw new SarvamError("Sarvam returned a non-JSON response", {
+      kind: "invalid_response",
+      cause: error,
+    });
   }
 }

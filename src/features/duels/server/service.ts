@@ -3,23 +3,23 @@ import { randomInt } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Lang } from "@/content/passages";
 import { ApiError } from "@/lib/api/errors";
-import { dayKeyAt, QUIZ_QUESTION_COUNT, quizXpAward, weekKeyAt } from "@/lib/game";
+import { dayKeyAt, QUIZ_QUESTION_COUNT, weekKeyAt } from "@/lib/game";
 import { isUniqueViolation, throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
-import type { ChallengeRow, QuizAttemptRow, QuizBankRow } from "@/types/database";
+import type { ChallengeRow, ProfileRow, QuizAttemptRow } from "@/types/database";
 import type { QuizQuestion } from "@/lib/sarvam/quiz-parse";
-import { scoreChoiceAnswers, type QuizFeedbackItem } from "@/features/boss-battle/scoring";
 import {
-  parseStoredQuestions,
-  type PublicQuizQuestion,
+  scoreChoiceAnswers,
+  type QuizFeedbackItem,
   type StoredAttemptResponses,
-} from "@/features/boss-battle/server/service";
-import { requireProfile } from "@/features/profile/server/store";
+} from "@/features/quiz/attempt";
 import {
-  awardXp,
-  getProgressSummary,
-  type ProgressSummary,
-} from "@/features/progress/server/service";
+  toPublicQuestions,
+  type PublicQuizQuestion,
+} from "@/features/quiz/questions";
+import { loadQuizRow } from "@/features/quiz/server/quiz-bank";
+import { getProgressSummary, type ProgressSummary } from "@/features/progress/server/service";
+import { grantQuizXp } from "@/features/rewards/server/grants";
 import {
   resolvePassageForChallenge,
   resolvePassageForUser,
@@ -90,28 +90,14 @@ async function loadQuizQuestions(
   supabase: SupabaseClient,
   quizId: string
 ): Promise<QuizQuestion[]> {
-  const { data, error } = await supabase
-    .from("quiz_bank")
-    .select("*")
-    .eq("id", quizId)
-    .maybeSingle();
-  throwDbError(error, "load challenge quiz");
-  if (!data) {
+  const loaded = await loadQuizRow(supabase, quizId);
+  if (!loaded) {
     throw new ApiError(500, "QUIZ_MISSING", "Is challenge ka quiz ab available nahi hai.");
   }
-  const questions = parseStoredQuestions((data as QuizBankRow).questions);
-  if (!questions) {
+  if (!loaded.questions) {
     throw new ApiError(500, "QUIZ_INVALID", "Is challenge ka quiz ab available nahi hai.");
   }
-  return questions;
-}
-
-function toPublicQuestions(questions: QuizQuestion[]): PublicQuizQuestion[] {
-  return questions.map((question, index) => ({
-    index,
-    question: question.question,
-    options: question.options,
-  }));
+  return loaded.questions;
 }
 
 export interface CreateChallengeResult {
@@ -129,11 +115,10 @@ export interface CreateChallengeResult {
 export async function createChallenge(
   supabase: SupabaseClient,
   userId: string,
+  profile: ProfileRow,
   input: { attemptId: string },
   now: Date = new Date()
 ): Promise<CreateChallengeResult> {
-  const profile = await requireProfile(supabase, userId);
-
   if (!isUuid(input.attemptId)) {
     throw new ApiError(404, "ATTEMPT_NOT_FOUND", "Yeh quiz attempt nahi mila.");
   }
@@ -153,8 +138,10 @@ export async function createChallenge(
   }
 
   // The quiz must still be valid; the passage must still exist for the invitee to read.
-  await loadQuizQuestions(supabase, attempt.quiz_id);
-  const passage = await resolvePassageForUser(supabase, userId, attempt.passage_id);
+  const [, passage] = await Promise.all([
+    loadQuizQuestions(supabase, attempt.quiz_id),
+    resolvePassageForUser(supabase, userId, attempt.passage_id),
+  ]);
 
   const creatorScore = Number(attempt.score);
   const createdAt = now.toISOString();
@@ -238,24 +225,6 @@ export async function getChallenge(
     status = "open";
   }
 
-  const creatorProfile = await loadPersonProfile(supabase, challenge.creator_id);
-  if (!creatorProfile) {
-    throw new ApiError(404, "CHALLENGE_NOT_FOUND", "Yeh challenge nahi mila.");
-  }
-
-  let invitee: ChallengePerson | null = null;
-  if (challenge.invitee_id && challenge.invitee_score !== null) {
-    const inviteeProfile = await loadPersonProfile(supabase, challenge.invitee_id);
-    if (inviteeProfile) {
-      invitee = {
-        ...inviteeProfile,
-        score: Number(challenge.invitee_score),
-      };
-    }
-  }
-
-  const passage = await resolvePassageForChallenge(supabase, challenge.passage_id);
-
   const viewerRole: ChallengeViewerRole =
     viewerId === challenge.creator_id
       ? "creator"
@@ -263,18 +232,37 @@ export async function getChallenge(
         ? "invitee"
         : "guest";
   const canPlay = status === "open" && viewerRole !== "creator";
+  const inviteeId = challenge.invitee_id;
+  const inviteeScore = challenge.invitee_score;
 
-  let questions: PublicQuizQuestion[] | null = null;
-  if (canPlay) {
-    questions = toPublicQuestions(await loadQuizQuestions(supabase, challenge.quiz_id));
+  const [creatorProfile, inviteeProfile, passage, loadedQuestions] = await Promise.all([
+    loadPersonProfile(supabase, challenge.creator_id),
+    inviteeId && inviteeScore !== null
+      ? loadPersonProfile(supabase, inviteeId)
+      : Promise.resolve(null),
+    resolvePassageForChallenge(supabase, challenge.passage_id),
+    canPlay ? loadQuizQuestions(supabase, challenge.quiz_id) : Promise.resolve(null),
+  ]);
+
+  if (!creatorProfile) {
+    throw new ApiError(404, "CHALLENGE_NOT_FOUND", "Yeh challenge nahi mila.");
   }
 
+  const invitee: ChallengePerson | null =
+    inviteeId && inviteeScore !== null && inviteeProfile
+      ? { ...inviteeProfile, score: Number(inviteeScore) }
+      : null;
+
+  const questions: PublicQuizQuestion[] | null = loadedQuestions
+    ? toPublicQuestions(loadedQuestions)
+    : null;
+
   let outcome: DuelOutcome | null = null;
-  if (status === "completed" && challenge.invitee_score !== null) {
+  if (status === "completed" && inviteeScore !== null) {
     if (viewerRole === "creator") {
-      outcome = duelOutcome(challenge.creator_score, Number(challenge.invitee_score));
+      outcome = duelOutcome(challenge.creator_score, Number(inviteeScore));
     } else if (viewerRole === "invitee") {
-      outcome = duelOutcome(Number(challenge.invitee_score), challenge.creator_score);
+      outcome = duelOutcome(Number(inviteeScore), challenge.creator_score);
     }
   }
 
@@ -379,12 +367,11 @@ async function buildRepeatSubmitResult(
 export async function submitChallenge(
   supabase: SupabaseClient,
   userId: string,
+  profile: ProfileRow,
   rawCode: string,
   answers: number[],
   now: Date = new Date()
 ): Promise<SubmitChallengeResult> {
-  const profile = await requireProfile(supabase, userId);
-
   if (answers.length !== QUIZ_QUESTION_COUNT) {
     throw new ApiError(400, "INVALID_ANSWERS", "Teeno sawalon ke jawab bhejo.");
   }
@@ -460,20 +447,14 @@ export async function submitChallenge(
 
   const dayKey = dayKeyAt(now);
   const weekKey = weekKeyAt(now);
-  const requestedPoints = quizXpAward(score);
-  const award =
-    requestedPoints > 0
-      ? await awardXp(supabase, {
-          userId,
-          kind: "quiz",
-          points: requestedPoints,
-          passageId: challenge.passage_id,
-          dayKey,
-          weekKey,
-          refKey: `quiz:${challenge.passage_id}:${dayKey}`,
-          metadata: { source: "challenge", code, score },
-        })
-      : { awarded: 0, duplicate: false };
+  const award = await grantQuizXp(supabase, {
+    userId,
+    passageId: challenge.passage_id,
+    score,
+    dayKey,
+    weekKey,
+    metadata: { source: "challenge", code },
+  });
 
   const responses: StoredAttemptResponses = { answers, feedback };
   const { error: insertError } = await supabase.from("quiz_attempts").insert({

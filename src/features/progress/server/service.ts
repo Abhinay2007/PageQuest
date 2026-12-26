@@ -98,59 +98,71 @@ export interface StreakResult {
   message: string | null;
 }
 
+const MAX_STREAK_UPDATE_ATTEMPTS = 5;
+
 /** Server-authoritative streak update for a qualifying action on `dayKey`. */
 export async function maybeQualifyStreak(
   supabase: SupabaseClient,
   userId: string,
   dayKey: string
 ): Promise<StreakResult> {
-  const profile = await getProfileRow(supabase, userId);
-  if (!profile) {
-    throw new ApiError(409, "PROFILE_REQUIRED", "Pehle apna profile banao.");
-  }
+  for (let attempt = 0; attempt < MAX_STREAK_UPDATE_ATTEMPTS; attempt++) {
+    const profile = await getProfileRow(supabase, userId);
+    if (!profile) {
+      throw new ApiError(409, "PROFILE_REQUIRED", "Pehle apna profile banao.");
+    }
 
-  const transition = applyQualifyingDay(
-    {
-      streak: profile.streak,
-      longestStreak: profile.longest_streak,
-      freezes: profile.freezes,
-      lastReadDay: profile.last_read_day,
-    },
-    dayKey
-  );
+    const transition = applyQualifyingDay(
+      {
+        streak: profile.streak,
+        longestStreak: profile.longest_streak,
+        freezes: profile.freezes,
+        lastReadDay: profile.last_read_day,
+      },
+      dayKey
+    );
 
-  if (!transition.qualifiedToday) {
+    if (!transition.qualifiedToday) {
+      return {
+        streak: profile.streak,
+        longestStreak: profile.longest_streak,
+        freezes: profile.freezes,
+        lastReadDay: profile.last_read_day,
+        qualifiedToday: false,
+        freezeUsed: false,
+        freezeEarned: false,
+        message: null,
+      };
+    }
+
+    // Optimistic lock on updated_at: a concurrent qualifying action either already
+    // applied today's transition (retry falls into the no-op branch) or we recompute.
+    const { data, error } = await supabase
+      .from("profiles")
+      .update({
+        streak: transition.streak,
+        longest_streak: transition.longestStreak,
+        freezes: transition.freezes,
+        last_read_day: transition.lastReadDay,
+      })
+      .eq("id", userId)
+      .eq("updated_at", profile.updated_at)
+      .select("id")
+      .maybeSingle();
+    throwDbError(error, "update streak");
+    if (!data) continue;
+
     return {
-      streak: profile.streak,
-      longestStreak: profile.longest_streak,
-      freezes: profile.freezes,
-      lastReadDay: profile.last_read_day,
-      qualifiedToday: false,
-      freezeUsed: false,
-      freezeEarned: false,
-      message: null,
+      streak: transition.streak,
+      longestStreak: transition.longestStreak,
+      freezes: transition.freezes,
+      lastReadDay: transition.lastReadDay,
+      qualifiedToday: transition.qualifiedToday,
+      freezeUsed: transition.freezeUsed,
+      freezeEarned: transition.freezeEarned,
+      message: transition.message,
     };
   }
 
-  const { error } = await supabase
-    .from("profiles")
-    .update({
-      streak: transition.streak,
-      longest_streak: transition.longestStreak,
-      freezes: transition.freezes,
-      last_read_day: transition.lastReadDay,
-    })
-    .eq("id", userId);
-  throwDbError(error, "update streak");
-
-  return {
-    streak: transition.streak,
-    longestStreak: transition.longestStreak,
-    freezes: transition.freezes,
-    lastReadDay: transition.lastReadDay,
-    qualifiedToday: transition.qualifiedToday,
-    freezeUsed: transition.freezeUsed,
-    freezeEarned: transition.freezeEarned,
-    message: transition.message,
-  };
+  throw new ApiError(409, "STREAK_CONFLICT", "Streak update nahi ho paya — phir try karo.");
 }

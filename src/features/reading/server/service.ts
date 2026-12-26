@@ -1,17 +1,18 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ApiError } from "@/lib/api/errors";
-import { dayKeyAt, weekKeyAt, secondsQualifyForStreak, XP_RULES } from "@/lib/game";
+import { dayKeyAt, weekKeyAt, secondsQualifyForStreak } from "@/lib/game";
 import { isUniqueViolation, throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
 import type { ReadingSessionRow } from "@/types/database";
 import {
-  awardXp,
   getProgressSummary,
   maybeQualifyStreak,
   type ProgressSummary,
   type StreakResult,
 } from "@/features/progress/server/service";
+import { rewardRefKeys } from "@/features/rewards/keys";
+import { grantPassageFinish, grantReadingMinutes } from "@/features/rewards/server/grants";
 import { resolvePassageForUser } from "./passages";
 
 /** A single foreground reading session can count at most 2 hours of active time. */
@@ -94,7 +95,7 @@ export async function completeReadingSession(
       .from("xp_events")
       .select("points")
       .eq("user_id", userId)
-      .eq("ref_key", `reading:${session.id}`)
+      .eq("ref_key", rewardRefKeys.readingSession(session.id))
       .maybeSingle();
     throwDbError(xpError, "load session xp");
     return {
@@ -133,22 +134,14 @@ export async function completeReadingSession(
 
   const dayKey = dayKeyAt(now);
   const weekKey = weekKeyAt(now);
-  const minutes = Math.floor(effectiveSeconds / 60);
-  const requestedPoints = minutes * XP_RULES.perMinute;
-
-  const award =
-    requestedPoints > 0
-      ? await awardXp(supabase, {
-          userId,
-          kind: "minutes",
-          points: requestedPoints,
-          passageId: session.passage_id,
-          dayKey,
-          weekKey,
-          refKey: `reading:${sessionId}`,
-          metadata: { activeSeconds: effectiveSeconds, minutes },
-        })
-      : { awarded: 0, duplicate: false };
+  const award = await grantReadingMinutes(supabase, {
+    userId,
+    sessionId,
+    passageId: session.passage_id,
+    activeSeconds: effectiveSeconds,
+    dayKey,
+    weekKey,
+  });
 
   const streakQualified = secondsQualifyForStreak(effectiveSeconds);
   const streak = streakQualified ? await maybeQualifyStreak(supabase, userId, dayKey) : null;
@@ -232,15 +225,12 @@ export async function finishPassage(
 
   const dayKey = dayKeyAt(now);
   const weekKey = weekKeyAt(now);
-  const award = await awardXp(supabase, {
+  const award = await grantPassageFinish(supabase, {
     userId,
-    kind: "finish",
-    points: XP_RULES.finishPassage,
     passageId: passage.id,
+    completions,
     dayKey,
     weekKey,
-    refKey: `finish:${passage.id}:${dayKey}`,
-    metadata: { completions },
   });
   const streak = await maybeQualifyStreak(supabase, userId, dayKey);
 

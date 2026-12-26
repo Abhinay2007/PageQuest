@@ -3,10 +3,13 @@ import { z } from "zod";
 
 const sarvamEnvSchema = z.object({
   SARVAM_API_KEY: z.string().trim().min(1, "SARVAM_API_KEY is missing"),
+  // Hindi narration voice override only; other languages use verified per-language speakers.
   SARVAM_TTS_SPEAKER: z.string().trim().min(1).default("aparna_hi_customer"),
   SARVAM_LLM_MODEL: z.string().trim().min(1).default("sarvam-105b-conversations"),
   SARVAM_STT_MODEL: z.string().trim().min(1).default("saaras:v4"),
   SARVAM_PRISM_MODEL: z.string().trim().min(1).default("sarvam-prism"),
+  SARVAM_DICTATE_MODEL: z.string().trim().min(1).default("dictate-v1"),
+  SARVAM_EMBEDDING_MODEL: z.string().trim().min(1).default("embeddinggemma-2"),
 });
 
 const supabasePublicEnvSchema = z.object({
@@ -45,6 +48,8 @@ export function getSarvamEnv(): SarvamEnv {
     SARVAM_LLM_MODEL: process.env.SARVAM_LLM_MODEL || undefined,
     SARVAM_STT_MODEL: process.env.SARVAM_STT_MODEL || undefined,
     SARVAM_PRISM_MODEL: process.env.SARVAM_PRISM_MODEL || undefined,
+    SARVAM_DICTATE_MODEL: process.env.SARVAM_DICTATE_MODEL || undefined,
+    SARVAM_EMBEDDING_MODEL: process.env.SARVAM_EMBEDDING_MODEL || undefined,
   });
 }
 

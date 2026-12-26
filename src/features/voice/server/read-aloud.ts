@@ -1,9 +1,9 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { langToSarvamCode } from "@/content/languages";
 import { ApiError } from "@/lib/api/errors";
 import { transcribeAudio } from "@/lib/sarvam/saaras";
 import { consumeAiQuota } from "@/features/ai/server/quota";
-import { requireProfile } from "@/features/profile/server/store";
 import { resolvePassageForUser } from "@/features/reading/server/passages";
 import { scoreReadAloud, type ReadAloudScore } from "@/features/voice/score";
 
@@ -15,7 +15,6 @@ export async function evaluateReadAloud(
   input: { passageId: string; paragraphIndex: number; audio: Blob; fileName: string },
   now: Date = new Date()
 ): Promise<ReadAloudScore & { passageId: string; paragraphIndex: number }> {
-  await requireProfile(supabase, userId);
   const passage = await resolvePassageForUser(supabase, userId, input.passageId);
   const targetText = passage.paragraphs[input.paragraphIndex];
   if (!targetText) {
@@ -26,7 +25,7 @@ export async function evaluateReadAloud(
   const transcription = await transcribeAudio(input.audio, {
     fileName: input.fileName,
     mode: "transcribe",
-    languageCode: passage.lang === "hi" ? "hi-IN" : "en-IN",
+    languageCode: langToSarvamCode(passage.lang),
   });
 
   const score = scoreReadAloud(targetText, transcription.transcript);

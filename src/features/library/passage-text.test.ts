@@ -51,6 +51,17 @@ describe("custom passage text helpers", () => {
     expect(detectPassageLanguage("123 ...")).toBe("hi");
   });
 
+  it("detects every supported Indian script", () => {
+    expect(detectPassageLanguage("একটি বড় গাছ ছিল।")).toBe("bn");
+    expect(detectPassageLanguage("એક મોટું ઝાડ હતું.")).toBe("gu");
+    expect(detectPassageLanguage("ಒಂದು ದೊಡ್ಡ ಮರವಿತ್ತು.")).toBe("kn");
+    expect(detectPassageLanguage("ഒരു വലിയ മരം ഉണ്ടായിരുന്നു.")).toBe("ml");
+    expect(detectPassageLanguage("ଏକ ବଡ଼ ଗଛ ଥିଲା।")).toBe("od");
+    expect(detectPassageLanguage("ਇੱਕ ਵੱਡਾ ਰੁੱਖ ਸੀ।")).toBe("pa");
+    expect(detectPassageLanguage("ஒரு பெரிய மரம் இருந்தது.")).toBe("ta");
+    expect(detectPassageLanguage("ఒక పెద్ద చెట్టు ఉండేది.")).toBe("te");
+  });
+
   it("estimates reading minutes with a minimum of one", () => {
     expect(estimatePassageMinutes(["short text"])).toBe(1);
     expect(estimatePassageMinutes([Array.from({ length: 360 }, () => "word").join(" ")])).toBe(2);

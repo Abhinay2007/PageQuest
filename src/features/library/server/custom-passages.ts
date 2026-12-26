@@ -5,7 +5,6 @@ import { ApiError } from "@/lib/api/errors";
 import { throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
 import type { CustomPassageRow } from "@/types/database";
-import { requireProfile } from "@/features/profile/server/store";
 import {
   CUSTOM_PASSAGE_MAX_CHARS,
   CUSTOM_PASSAGE_MAX_COUNT,
@@ -17,11 +16,13 @@ import {
   splitPassageIntoParagraphs,
 } from "@/features/library/passage-text";
 
+export type CustomPassageSource = "paste" | "photo";
+
 export interface CustomPassage {
   id: string;
   title: string;
   lang: Lang;
-  source: "paste";
+  source: CustomPassageSource;
   paragraphs: string[];
   estMinutes: number;
   createdAt: string;
@@ -31,7 +32,7 @@ export interface CustomPassageSummary {
   id: string;
   title: string;
   lang: Lang;
-  source: "paste";
+  source: CustomPassageSource;
   paragraphCount: number;
   estMinutes: number;
   preview: string;
@@ -50,7 +51,7 @@ function toCustomPassage(row: CustomPassageRow): CustomPassage {
     id: row.id,
     title: row.title,
     lang: row.lang,
-    source: "paste",
+    source: row.source,
     paragraphs,
     estMinutes: estimatePassageMinutes(paragraphs),
     createdAt: row.created_at,
@@ -63,12 +64,68 @@ function toSummary(row: CustomPassageRow): CustomPassageSummary {
     id: row.id,
     title: row.title,
     lang: row.lang,
-    source: "paste",
+    source: row.source,
     paragraphCount: paragraphs.length,
     estMinutes: estimatePassageMinutes(paragraphs),
     preview: paragraphs[0]?.slice(0, 140) ?? "",
     createdAt: row.created_at,
   };
+}
+
+function cleanPassageTitle(rawTitle: string): string {
+  const title = rawTitle.replace(/\s+/g, " ").trim();
+  if (!title) {
+    throw new ApiError(422, "INVALID_TITLE", "Passage ka shirshak likho.");
+  }
+  if (title.length > CUSTOM_PASSAGE_TITLE_MAX_CHARS) {
+    throw new ApiError(
+      422,
+      "TITLE_TOO_LONG",
+      `Shirshak ${CUSTOM_PASSAGE_TITLE_MAX_CHARS} akshar se chhota rakho.`
+    );
+  }
+  return title;
+}
+
+async function assertCanAddCustomPassage(supabase: SupabaseClient, userId: string): Promise<void> {
+  const { count, error } = await supabase
+    .from("custom_passages")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", userId);
+  throwDbError(error, "count custom passages");
+  if ((count ?? 0) >= CUSTOM_PASSAGE_MAX_COUNT) {
+    throw new ApiError(
+      409,
+      "PASSAGE_LIMIT_REACHED",
+      "Apne custom passages ki limit poori ho gayi — kuch purane delete karo."
+    );
+  }
+}
+
+async function insertCustomPassage(
+  supabase: SupabaseClient,
+  userId: string,
+  input: { title: string; lang: Lang; paragraphs: string[]; source: CustomPassageSource },
+  now: Date
+): Promise<CustomPassage> {
+  await assertCanAddCustomPassage(supabase, userId);
+  const { data, error } = await supabase
+    .from("custom_passages")
+    .insert({
+      user_id: userId,
+      title: input.title,
+      lang: input.lang,
+      source: input.source,
+      paragraphs: input.paragraphs,
+      created_at: now.toISOString(),
+    })
+    .select("*")
+    .single();
+  throwDbError(error, "create custom passage");
+  if (!data) {
+    throw new ApiError(500, "DATABASE_ERROR", "Passage save nahi ho paya — thodi der baad try karo.");
+  }
+  return toCustomPassage(data as CustomPassageRow);
 }
 
 export interface CreateCustomPassageInput {
@@ -83,20 +140,7 @@ export async function createCustomPassage(
   input: CreateCustomPassageInput,
   now: Date = new Date()
 ): Promise<CustomPassage> {
-  await requireProfile(supabase, userId);
-
-  const title = input.title.replace(/\s+/g, " ").trim();
-  if (!title) {
-    throw new ApiError(422, "INVALID_TITLE", "Passage ka shirshak likho.");
-  }
-  if (title.length > CUSTOM_PASSAGE_TITLE_MAX_CHARS) {
-    throw new ApiError(
-      422,
-      "TITLE_TOO_LONG",
-      `Shirshak ${CUSTOM_PASSAGE_TITLE_MAX_CHARS} akshar se chhota rakho.`
-    );
-  }
-
+  const title = cleanPassageTitle(input.title);
   const normalizedText = normalizePassageText(input.text);
   if (normalizedText.length < CUSTOM_PASSAGE_MIN_CHARS) {
     throw new ApiError(
@@ -118,37 +162,64 @@ export async function createCustomPassage(
     throw new ApiError(422, "PASSAGE_EMPTY", "Text paste karo.");
   }
 
-  const { count, error: countError } = await supabase
-    .from("custom_passages")
-    .select("id", { count: "exact", head: true })
-    .eq("user_id", userId);
-  throwDbError(countError, "count custom passages");
-  if ((count ?? 0) >= CUSTOM_PASSAGE_MAX_COUNT) {
+  const lang = input.lang ?? detectPassageLanguage(normalizedText);
+  return insertCustomPassage(
+    supabase,
+    userId,
+    { title, lang, paragraphs, source: "paste" },
+    now
+  );
+}
+
+/** Save text extracted by Document AI Parse as a photo/PDF passage in My Library. */
+export async function createCustomPassageFromDocument(
+  supabase: SupabaseClient,
+  userId: string,
+  input: { title: string; lang: Lang; text: string },
+  now: Date = new Date()
+): Promise<CustomPassage> {
+  const title = cleanPassageTitle(input.title);
+  const normalizedText = normalizePassageText(input.text);
+  if (normalizedText.length < CUSTOM_PASSAGE_MIN_CHARS) {
     throw new ApiError(
-      409,
-      "PASSAGE_LIMIT_REACHED",
-      "Apne custom passages ki limit poori ho gayi — kuch purane delete karo."
+      422,
+      "PARSE_TEXT_TOO_SHORT",
+      "Parsed page me padhne layak text nahi mila."
     );
   }
+  if (normalizedText.length > CUSTOM_PASSAGE_MAX_CHARS) {
+    throw new ApiError(
+      422,
+      "PARSE_TEXT_TOO_LONG",
+      "Parsed document 50,000 akshar se lamba hai — chhote pages upload karo."
+    );
+  }
+  const paragraphs = splitPassageIntoParagraphs(normalizedText);
+  if (paragraphs.length === 0) {
+    throw new ApiError(422, "PASSAGE_EMPTY", "Parsed page khali hai.");
+  }
+  return insertCustomPassage(
+    supabase,
+    userId,
+    { title, lang: input.lang, paragraphs, source: "photo" },
+    now
+  );
+}
 
-  const lang = input.lang ?? detectPassageLanguage(normalizedText);
+export async function getCustomPassage(
+  supabase: SupabaseClient,
+  userId: string,
+  passageId: string
+): Promise<CustomPassage | null> {
+  if (!isUuid(passageId)) return null;
   const { data, error } = await supabase
     .from("custom_passages")
-    .insert({
-      user_id: userId,
-      title,
-      lang,
-      source: "paste",
-      paragraphs,
-      created_at: now.toISOString(),
-    })
     .select("*")
-    .single();
-  throwDbError(error, "create custom passage");
-  if (!data) {
-    throw new ApiError(500, "DATABASE_ERROR", "Passage save nahi ho paya — thodi der baad try karo.");
-  }
-  return toCustomPassage(data as CustomPassageRow);
+    .eq("id", passageId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  throwDbError(error, "load custom passage");
+  return data ? toCustomPassage(data as CustomPassageRow) : null;
 }
 
 export async function listCustomPassages(
