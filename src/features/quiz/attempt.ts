@@ -21,6 +21,7 @@ export interface StoredVoiceAnswer {
   matchedIndex: number;
   correct: boolean;
   confidence: number;
+  correctProbability?: number;
 }
 
 export interface StoredAttemptResponses {
@@ -28,6 +29,54 @@ export interface StoredAttemptResponses {
   feedback?: QuizFeedbackItem[];
   openAnswers?: Record<string, StoredOpenAnswer>;
   voiceAnswers?: Record<string, StoredVoiceAnswer>;
+  /** Server-recorded result of the quiz XP grant for this attempt. */
+  xpAlreadyAwardedToday?: boolean;
+}
+
+/** Voice answers below this Prism choice-confidence ask the student to try again. */
+export const PRISM_MIN_VOICE_CONFIDENCE = 0.55;
+/** Open answers need a confident yes/no; the uncertain middle asks for more detail. */
+export const OPEN_ANSWER_HIGH_CONFIDENCE = 0.7;
+export const OPEN_ANSWER_LOW_CONFIDENCE = 0.3;
+
+/** True when a question already has a locked open/voice verdict. */
+export function hasFinalFreeAnswer(responses: unknown, questionIndex: number): boolean {
+  const current = (responses ?? {}) as StoredAttemptResponses;
+  const key = String(questionIndex);
+  return Boolean(current.openAnswers?.[key] || current.voiceAnswers?.[key]);
+}
+
+export interface VoiceVerdictInput {
+  matchedIndex: number;
+  correctIndex: number;
+  pickConfidence: number;
+  correctProbability: number;
+}
+
+export interface VoiceVerdict {
+  needsRetry: boolean;
+  matchedIndex: number | null;
+  correct: boolean | null;
+}
+
+/**
+ * Decide a spoken answer using both Prism outputs:
+ * low choice confidence asks for a retry; otherwise Prism's `noul` probability
+ * is authoritative, falling back to the matched option only in the uncertain band.
+ */
+export function resolveVoiceAnswer(input: VoiceVerdictInput): VoiceVerdict {
+  if (input.pickConfidence < PRISM_MIN_VOICE_CONFIDENCE) {
+    return { needsRetry: true, matchedIndex: null, correct: null };
+  }
+  let correct: boolean;
+  if (input.correctProbability >= OPEN_ANSWER_HIGH_CONFIDENCE) {
+    correct = true;
+  } else if (input.correctProbability <= OPEN_ANSWER_LOW_CONFIDENCE) {
+    correct = false;
+  } else {
+    correct = input.matchedIndex === input.correctIndex;
+  }
+  return { needsRetry: false, matchedIndex: input.matchedIndex, correct };
 }
 
 /**

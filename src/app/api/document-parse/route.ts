@@ -7,7 +7,10 @@ import {
   isSupportedDocumentFile,
   type DocumentContentType,
 } from "@/lib/sarvam/vision";
-import { createDocumentParseJob } from "@/features/library/server/document-import";
+import {
+  createDocumentParseJob,
+  listDocumentParseJobs,
+} from "@/features/library/server/document-import";
 
 const CONTENT_TYPES: readonly DocumentContentType[] = ["printed", "handwritten", "mixed"];
 
@@ -25,6 +28,11 @@ function defaultTitleFromFileName(fileName: string): string {
   const cleaned = withoutExtension.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
   return cleaned || "Document";
 }
+
+export const GET = defineRoute({ auth: "profile" }, async ({ supabase, user }) => {
+  const jobs = await listDocumentParseJobs(supabase, user.id);
+  return { jobs };
+});
 
 export const POST = defineRoute({ auth: "profile", status: 201 }, async ({ request, supabase, user }) => {
   const form = await parseFormData(request, "Document form sahi nahi hai.");
@@ -46,7 +54,7 @@ export const POST = defineRoute({ auth: "profile", status: 201 }, async ({ reque
     throw new ApiError(400, "EMPTY_DOCUMENT", "Document file khali hai.");
   }
   if (uploaded.size > DOCUMENT_AI_MAX_BYTES) {
-    throw new ApiError(413, "DOCUMENT_TOO_LARGE", "Document 25 MB se chhota hona chahiye.");
+    throw new ApiError(413, "DOCUMENT_TOO_LARGE", "Document 100 MB se chhota hona chahiye.");
   }
 
   const fileName = uploaded.name || formString(form, "fileName")?.trim() || "document.pdf";

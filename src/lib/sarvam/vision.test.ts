@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DOCUMENT_AI_MAX_BYTES,
   extractParseTextFromResult,
   isSupportedDocumentFile,
   isTerminalParseStatus,
@@ -7,6 +8,10 @@ import {
 } from "./vision";
 
 describe("Document AI helpers", () => {
+  it("matches Sarvam's 100 MiB document limit", () => {
+    expect(DOCUMENT_AI_MAX_BYTES).toBe(100 * 1024 * 1024);
+  });
+
   it("accepts supported extensions case-insensitively and rejects GIF", () => {
     expect(isSupportedDocumentFile("Page.PDF")).toBe(true);
     expect(isSupportedDocumentFile("scan.jpeg")).toBe(true);

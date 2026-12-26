@@ -22,12 +22,12 @@ const defaultDeps: RouteDeps = {
   parseJson: parseJsonBody,
 };
 
-export type AuthMode = "user" | "profile";
+export type AuthMode = "user" | "profile" | "optional";
 
 export interface RouteContext<P, B, A extends AuthMode> {
   request: Request;
   params: P;
-  user: User;
+  user: A extends "optional" ? User | null : User;
   supabase: SupabaseClient;
   body: B;
   /** Loaded by the wrapper only when `auth: "profile"`; otherwise `null`. */
@@ -66,7 +66,7 @@ export function defineRoute<
   return async (request, context) => {
     try {
       const user = await resolved.getUser(request);
-      if (!user) {
+      if (!user && authMode !== "optional") {
         throw new ApiError(401, "UNAUTHORIZED", "Pehle app me sign in karo.");
       }
 
@@ -79,6 +79,9 @@ export function defineRoute<
 
       let profile: ProfileRow | null = null;
       if (authMode === "profile") {
+        if (!user) {
+          throw new ApiError(401, "UNAUTHORIZED", "Pehle app me sign in karo.");
+        }
         profile = await resolved.getProfile(supabase, user.id);
         if (!profile) {
           throw new ApiError(409, "PROFILE_REQUIRED", "Pehle apna profile banao.");
@@ -88,7 +91,7 @@ export function defineRoute<
       const data = await handler({
         request,
         params,
-        user,
+        user: user as A extends "optional" ? User | null : User,
         supabase,
         body,
         profile: profile as A extends "profile" ? ProfileRow : null,

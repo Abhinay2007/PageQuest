@@ -11,18 +11,21 @@ import { throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
 import type { QuizAttemptRow } from "@/types/database";
 import { consumeAiQuota } from "@/features/ai/server/quota";
-import type {
-  StoredAttemptResponses,
-  StoredOpenAnswer,
-  StoredVoiceAnswer,
+import {
+  hasFinalFreeAnswer,
+  resolveVoiceAnswer,
+  OPEN_ANSWER_HIGH_CONFIDENCE,
+  OPEN_ANSWER_LOW_CONFIDENCE,
+  type StoredOpenAnswer,
+  type StoredVoiceAnswer,
 } from "@/features/quiz/attempt";
 import { loadQuizRow } from "@/features/quiz/server/quiz-bank";
 
-/** Voice answers below this Prism choice-confidence ask the student to try again. */
-export const PRISM_MIN_VOICE_CONFIDENCE = 0.55;
-/** Open answers need a confident yes/no; the uncertain middle asks for more detail. */
-export const OPEN_ANSWER_HIGH_CONFIDENCE = 0.7;
-export const OPEN_ANSWER_LOW_CONFIDENCE = 0.3;
+export {
+  PRISM_MIN_VOICE_CONFIDENCE,
+  OPEN_ANSWER_HIGH_CONFIDENCE,
+  OPEN_ANSWER_LOW_CONFIDENCE,
+} from "@/features/quiz/attempt";
 
 async function loadAttemptContext(
   supabase: SupabaseClient,
@@ -51,6 +54,13 @@ async function loadAttemptContext(
   if (attempt.status === "completed") {
     throw new ApiError(409, "ATTEMPT_COMPLETED", "Yeh quiz attempt poora ho chuka hai.");
   }
+  if (hasFinalFreeAnswer(attempt.responses, questionIndex)) {
+    throw new ApiError(
+      409,
+      "ANSWER_ALREADY_JUDGED",
+      "Is sawal ka jawab lock ho chuka hai — ab ise badla nahi ja sakta."
+    );
+  }
 
   const loaded = await loadQuizRow(supabase, attempt.quiz_id);
   if (!loaded) {
@@ -60,6 +70,44 @@ async function loadAttemptContext(
     throw new ApiError(500, "QUIZ_INVALID", "Quiz abhi available nahi hai.");
   }
   return { attempt, quiz: loaded.quiz, question: loaded.questions[questionIndex] };
+}
+
+async function saveFreeAnswer(
+  supabase: SupabaseClient,
+  userId: string,
+  attemptId: string,
+  questionIndex: number,
+  mode: "open" | "voice",
+  answer: StoredOpenAnswer | StoredVoiceAnswer
+): Promise<void> {
+  const { data, error } = await supabase.rpc("record_quiz_free_answer", {
+    p_attempt_id: attemptId,
+    p_user_id: userId,
+    p_question_index: questionIndex,
+    p_mode: mode,
+    p_answer: answer,
+  });
+  throwDbError(error, "save judged answer");
+  const row = (Array.isArray(data) ? data[0] : data) as { outcome?: string } | undefined;
+  if (!row) {
+    throw new ApiError(500, "DATABASE_ERROR", "Jawab save nahi ho paya — thodi der baad try karo.");
+  }
+  if (row.outcome === "not_found") {
+    throw new ApiError(404, "ATTEMPT_NOT_FOUND", "Yeh quiz attempt nahi mila.");
+  }
+  if (row.outcome === "completed") {
+    throw new ApiError(409, "ATTEMPT_COMPLETED", "Yeh quiz attempt poora ho chuka hai.");
+  }
+  if (row.outcome === "answered") {
+    throw new ApiError(
+      409,
+      "ANSWER_ALREADY_JUDGED",
+      "Is sawal ka jawab lock ho chuka hai — ab ise badla nahi ja sakta."
+    );
+  }
+  if (row.outcome !== "saved") {
+    throw new ApiError(500, "DATABASE_ERROR", "Jawab save nahi ho paya — thodi der baad try karo.");
+  }
 }
 
 export interface VoiceAnswerResult {
@@ -82,7 +130,7 @@ export async function judgeVoiceAnswer(
   audio: { blob: Blob; fileName: string },
   now: Date = new Date()
 ): Promise<VoiceAnswerResult> {
-  const { attempt, question } = await loadAttemptContext(
+  const { attempt, quiz, question } = await loadAttemptContext(
     supabase,
     userId,
     attemptId,
@@ -93,6 +141,7 @@ export async function judgeVoiceAnswer(
   const transcription = await transcribeAudio(audio.blob, {
     fileName: audio.fileName,
     mode: "transcribe",
+    languageCode: langToSarvamCode(quiz.language),
   });
 
   await consumeAiQuota(supabase, userId, "prism", { now });
@@ -135,7 +184,14 @@ export async function judgeVoiceAnswer(
     throw new ApiError(502, "PRISM_BAD_RESPONSE", "AI abhi jawab check nahi kar paya.");
   }
 
-  if (pick.confidence < PRISM_MIN_VOICE_CONFIDENCE) {
+  const verdict = resolveVoiceAnswer({
+    matchedIndex,
+    correctIndex: question.correctIndex,
+    pickConfidence: pick.confidence,
+    correctProbability: correctAnswer.noul,
+  });
+
+  if (verdict.needsRetry || verdict.correct === null) {
     return {
       questionIndex,
       transcript: transcription.transcript,
@@ -148,29 +204,14 @@ export async function judgeVoiceAnswer(
     };
   }
 
-  const correct = matchedIndex === question.correctIndex;
-  const current = (attempt.responses ?? {}) as StoredAttemptResponses;
-  const voiceAnswers: Record<string, StoredVoiceAnswer> = {
-    ...(current.voiceAnswers ?? {}),
-    [String(questionIndex)]: {
-      transcript: transcription.transcript,
-      matchedIndex,
-      correct,
-      confidence: pick.confidence,
-    },
-  };
-  const responses: StoredAttemptResponses = { ...current, voiceAnswers };
-  if (responses.openAnswers) {
-    const openCopy = { ...responses.openAnswers };
-    delete openCopy[String(questionIndex)];
-    responses.openAnswers = openCopy;
-  }
-  const { error: updateError } = await supabase
-    .from("quiz_attempts")
-    .update({ responses })
-    .eq("id", attempt.id)
-    .eq("user_id", userId);
-  throwDbError(updateError, "save voice answer");
+  const correct = verdict.correct;
+  await saveFreeAnswer(supabase, userId, attempt.id, questionIndex, "voice", {
+    transcript: transcription.transcript,
+    matchedIndex,
+    correct,
+    confidence: pick.confidence,
+    correctProbability: correctAnswer.noul,
+  } satisfies StoredVoiceAnswer);
 
   return {
     questionIndex,
@@ -293,6 +334,12 @@ export async function judgeOpenAnswer(
   const correct = probability >= OPEN_ANSWER_HIGH_CONFIDENCE;
   const confidence = correct ? probability : 1 - probability;
 
+  await saveFreeAnswer(supabase, userId, attempt.id, questionIndex, "open", {
+    answer: trimmed,
+    correct,
+    confidence,
+  } satisfies StoredOpenAnswer);
+
   let feedback: string | null = null;
   try {
     await consumeAiQuota(supabase, userId, "feedback", { now });
@@ -311,24 +358,6 @@ export async function judgeOpenAnswer(
       error instanceof Error ? error.message : error
     );
   }
-
-  const current = (attempt.responses ?? {}) as StoredAttemptResponses;
-  const openAnswers: Record<string, StoredOpenAnswer> = {
-    ...(current.openAnswers ?? {}),
-    [String(questionIndex)]: { answer: trimmed, correct, confidence },
-  };
-  const responses: StoredAttemptResponses = { ...current, openAnswers };
-  if (responses.voiceAnswers) {
-    const voiceCopy = { ...responses.voiceAnswers };
-    delete voiceCopy[String(questionIndex)];
-    responses.voiceAnswers = voiceCopy;
-  }
-  const { error: updateError } = await supabase
-    .from("quiz_attempts")
-    .update({ responses })
-    .eq("id", attempt.id)
-    .eq("user_id", userId);
-  throwDbError(updateError, "save open answer");
 
   return {
     questionIndex,

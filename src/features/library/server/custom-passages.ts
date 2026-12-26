@@ -171,13 +171,18 @@ export async function createCustomPassage(
   );
 }
 
-/** Save text extracted by Document AI Parse as a photo/PDF passage in My Library. */
-export async function createCustomPassageFromDocument(
-  supabase: SupabaseClient,
-  userId: string,
-  input: { title: string; lang: Lang; text: string },
-  now: Date = new Date()
-): Promise<CustomPassage> {
+export interface PreparedDocumentPassage {
+  title: string;
+  lang: Lang;
+  paragraphs: string[];
+}
+
+/** Validate and normalise parsed Document AI text before creating a custom passage. */
+export function prepareDocumentPassage(input: {
+  title: string;
+  lang: Lang;
+  text: string;
+}): PreparedDocumentPassage {
   const title = cleanPassageTitle(input.title);
   const normalizedText = normalizePassageText(input.text);
   if (normalizedText.length < CUSTOM_PASSAGE_MIN_CHARS) {
@@ -198,10 +203,21 @@ export async function createCustomPassageFromDocument(
   if (paragraphs.length === 0) {
     throw new ApiError(422, "PASSAGE_EMPTY", "Parsed page khali hai.");
   }
+  return { title, lang: input.lang, paragraphs };
+}
+
+/** Save text extracted by Document AI Parse as a photo/PDF passage in My Library. */
+export async function createCustomPassageFromDocument(
+  supabase: SupabaseClient,
+  userId: string,
+  input: { title: string; lang: Lang; text: string },
+  now: Date = new Date()
+): Promise<CustomPassage> {
+  const prepared = prepareDocumentPassage(input);
   return insertCustomPassage(
     supabase,
     userId,
-    { title, lang: input.lang, paragraphs, source: "photo" },
+    { ...prepared, source: "photo" },
     now
   );
 }
@@ -244,6 +260,23 @@ export async function deleteCustomPassage(
   if (!isUuid(passageId)) {
     throw new ApiError(404, "PASSAGE_NOT_FOUND", "Yeh custom passage nahi mila.");
   }
+
+  // A shared challenge still links to this passage; keep it readable until
+  // the challenge is no longer relevant.
+  const { count: challengeCount, error: challengeError } = await supabase
+    .from("challenges")
+    .select("code", { count: "exact", head: true })
+    .eq("passage_id", passageId)
+    .eq("creator_id", userId);
+  throwDbError(challengeError, "check custom passage challenges");
+  if ((challengeCount ?? 0) > 0) {
+    throw new ApiError(
+      409,
+      "PASSAGE_HAS_CHALLENGE",
+      "Is passage par challenge link ban chuka hai — isliye ise delete nahi kar sakte."
+    );
+  }
+
   const { data, error } = await supabase
     .from("custom_passages")
     .delete()

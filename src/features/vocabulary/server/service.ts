@@ -1,10 +1,9 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { Lang } from "@/content/languages";
+import { isLang, type Lang } from "@/content/languages";
 import { ApiError } from "@/lib/api/errors";
 import { wordExplanationCacheKey } from "@/lib/cache/keys";
 import { singleflight } from "@/lib/cache/singleflight";
-import { getSarvamEnv } from "@/lib/env";
 import { generateWordExplanation, type WordExplanation } from "@/lib/sarvam/vocabulary";
 import { throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
@@ -25,6 +24,7 @@ export interface SavedWord {
   id: string;
   word: string;
   passageId: string | null;
+  language: Lang | null;
   meaning: string;
   example: string;
   createdAt: string;
@@ -87,7 +87,9 @@ export async function explainWord(
     throw new ApiError(400, "WORD_NOT_IN_PASSAGE", "Yeh shabd is passage me nahi mila.");
   }
 
-  const model = getSarvamEnv().SARVAM_LLM_MODEL;
+  // Resolve the cache key without requiring SARVAM_API_KEY so previously cached
+  // explanations stay available when the key is missing/invalid.
+  const model = process.env.SARVAM_LLM_MODEL?.trim() || "sarvam-105b-conversations";
   const hash = wordExplanationCacheKey({
     word,
     passageId: passage.id,
@@ -107,7 +109,6 @@ export async function explainWord(
     };
   }
 
-  await consumeAiQuota(supabase, userId, "word_explain", { now });
   let joinedCache = false;
   const explanation = await singleflight(`word-explain:${hash}`, async () => {
     // A concurrent request may have populated the cache before this loader started.
@@ -116,6 +117,7 @@ export async function explainWord(
       joinedCache = true;
       return again;
     }
+    await consumeAiQuota(supabase, userId, "word_explain", { now });
     const generated = await generateWordExplanation({
       word,
       passageTitle: passage.title,
@@ -162,6 +164,7 @@ export async function saveWord(
         user_id: userId,
         word: explanation.word,
         passage_id: explanation.passageId,
+        language: explanation.language,
         meaning: explanation.meaning,
         example: explanation.example,
       },
@@ -178,6 +181,7 @@ export async function saveWord(
       id: data.id as string,
       word: data.word as string,
       passageId: (data.passage_id as string | null) ?? null,
+      language: isLang(data.language) ? data.language : explanation.language,
       meaning: data.meaning as string,
       example: data.example as string,
       createdAt: data.created_at as string,
@@ -201,6 +205,7 @@ export async function listWords(
     id: row.id as string,
     word: row.word as string,
     passageId: (row.passage_id as string | null) ?? null,
+    language: isLang(row.language) ? row.language : null,
     meaning: row.meaning as string,
     example: row.example as string,
     createdAt: row.created_at as string,

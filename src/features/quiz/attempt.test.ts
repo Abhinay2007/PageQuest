@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   AttemptResponseError,
+  OPEN_ANSWER_HIGH_CONFIDENCE,
+  OPEN_ANSWER_LOW_CONFIDENCE,
+  PRISM_MIN_VOICE_CONFIDENCE,
+  hasFinalFreeAnswer,
+  resolveVoiceAnswer,
   scoreAttemptResponses,
   type ScorableQuestion,
 } from "./attempt";
@@ -73,5 +78,56 @@ describe("scoreAttemptResponses", () => {
 
   it("throws when the answer count does not match", () => {
     expect(() => scoreAttemptResponses(questions, [0, 1])).toThrow(RangeError);
+  });
+});
+
+describe("voice answer verdict", () => {
+  it("asks for a retry when Prism pick confidence is below the threshold", () => {
+    expect(resolveVoiceAnswer({
+      matchedIndex: 0,
+      correctIndex: 0,
+      pickConfidence: PRISM_MIN_VOICE_CONFIDENCE - 0.01,
+      correctProbability: 0.95,
+    })).toEqual({ needsRetry: true, matchedIndex: null, correct: null });
+  });
+
+  it("uses high Prism probability even when the picked option differs", () => {
+    expect(resolveVoiceAnswer({
+      matchedIndex: 2,
+      correctIndex: 0,
+      pickConfidence: PRISM_MIN_VOICE_CONFIDENCE,
+      correctProbability: OPEN_ANSWER_HIGH_CONFIDENCE,
+    })).toEqual({ needsRetry: false, matchedIndex: 2, correct: true });
+  });
+
+  it("uses low Prism probability even when the picked option matches", () => {
+    expect(resolveVoiceAnswer({
+      matchedIndex: 1,
+      correctIndex: 1,
+      pickConfidence: 0.9,
+      correctProbability: OPEN_ANSWER_LOW_CONFIDENCE,
+    })).toEqual({ needsRetry: false, matchedIndex: 1, correct: false });
+  });
+
+  it("falls back to the matched option in the uncertain band", () => {
+    expect(resolveVoiceAnswer({
+      matchedIndex: 1,
+      correctIndex: 1,
+      pickConfidence: 0.9,
+      correctProbability: 0.5,
+    })).toEqual({ needsRetry: false, matchedIndex: 1, correct: true });
+    expect(resolveVoiceAnswer({
+      matchedIndex: 0,
+      correctIndex: 2,
+      pickConfidence: 0.9,
+      correctProbability: 0.5,
+    })).toEqual({ needsRetry: false, matchedIndex: 0, correct: false });
+  });
+
+  it("detects already-persisted open or voice verdicts", () => {
+    expect(hasFinalFreeAnswer({}, 0)).toBe(false);
+    expect(hasFinalFreeAnswer({ openAnswers: { "1": { answer: "x", correct: true, confidence: 0.8 } } }, 1)).toBe(true);
+    expect(hasFinalFreeAnswer({ voiceAnswers: { "2": { transcript: "x", matchedIndex: 0, correct: false, confidence: 0.6 } } }, 2)).toBe(true);
+    expect(hasFinalFreeAnswer({ openAnswers: { "1": { answer: "x", correct: true, confidence: 0.8 } } }, 0)).toBe(false);
   });
 });

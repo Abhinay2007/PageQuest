@@ -45,6 +45,14 @@ export const BOOKS: Book[] = [
     "emoji": "📚",
     "color": "#1E7B4C",
     "desc": "Aam logon ki kahani, dil ko chhoone wali. Hindi me."
+  },
+  {
+    "id": "kabir",
+    "title": "Kabir ke Dohe",
+    "author": "Sant Kabir",
+    "emoji": "🪔",
+    "color": "#B45309",
+    "desc": "Dohe jo jeevan ki gehri seekh sikhate hain. Hindi me."
   }
 ];
 
@@ -179,7 +187,7 @@ const CURATED_PASSAGES: Passage[] = [
   },
   {
     "id": "prem-03",
-    "bookId": "premchand",
+    "bookId": "kabir",
     "title": "कबीर के दोहे",
     "lang": "hi",
     "estMinutes": 3,

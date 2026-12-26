@@ -107,9 +107,10 @@ export async function searchPassagesByMeaning(
     if (saveError) {
       // Cache write failure should not hide real search results just computed.
       console.error("[embeddings] save passage embeddings failed:", saveError.message);
-    } else {
-      missing.forEach((passage, index) => cachedById.set(passage.id, missingVectors[index]));
     }
+    // Always include freshly computed vectors in this response, even if the
+    // best-effort cache write failed.
+    missing.forEach((passage, index) => cachedById.set(passage.id, missingVectors[index]));
   }
 
   const ranked = candidates

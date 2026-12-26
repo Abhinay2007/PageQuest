@@ -5,9 +5,9 @@ import { getChallenge } from "@/features/duels/server/service";
 const paramsSchema = z.object({ code: z.string() });
 
 export const GET = defineRoute(
-  { params: paramsSchema },
+  { auth: "optional", params: paramsSchema },
   async ({ supabase, user, params }) => {
-    const challenge = await getChallenge(supabase, user.id, params.code);
+    const challenge = await getChallenge(supabase, user?.id ?? null, params.code);
     return { challenge };
   }
 );

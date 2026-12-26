@@ -118,6 +118,32 @@ describe("defineRoute", () => {
     expect(response.status).toBe(404);
     await expect(response.json()).resolves.toEqual({ error: "Missing", code: "NOT_FOUND" });
   });
+
+  it("allows guests in optional auth mode without loading a profile", async () => {
+    const getProfile = vi.fn(async () => profile);
+    const handler = vi.fn(async ({ user, profile: loaded }) => ({
+      userId: user?.id ?? null,
+      profile: loaded,
+    }));
+    const route = defineRoute(
+      { auth: "optional" },
+      handler,
+      deps({ getUser: async () => null, getProfile })
+    );
+    const response = await route(new Request("http://test/api/public"));
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ userId: null, profile: null });
+    expect(getProfile).not.toHaveBeenCalled();
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes the signed-in user in optional auth mode", async () => {
+    const handler = vi.fn(async ({ user }) => ({ userId: user?.id ?? null }));
+    const route = defineRoute({ auth: "optional" }, handler, deps());
+    const response = await route(new Request("http://test/api/public"));
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ userId: "user-1" });
+  });
 });
 
 describe("withRouteErrors", () => {

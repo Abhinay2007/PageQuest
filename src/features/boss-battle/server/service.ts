@@ -2,7 +2,7 @@ import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Lang } from "@/content/languages";
 import { ApiError } from "@/lib/api/errors";
-import { dayKeyAt, QUIZ_QUESTION_COUNT, weekKeyAt } from "@/lib/game";
+import { dayKeyAt, quizXpAward, QUIZ_QUESTION_COUNT, weekKeyAt } from "@/lib/game";
 import { isUniqueViolation, throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
 import type { QuizAttemptRow } from "@/types/database";
@@ -16,7 +16,6 @@ import {
 } from "@/features/quiz/attempt";
 import { toPublicQuestions, type PublicQuizQuestion } from "@/features/quiz/questions";
 import { getOrCreateQuiz, loadQuizRow } from "@/features/quiz/server/quiz-bank";
-import { grantQuizXp } from "@/features/rewards/server/grants";
 
 export type { QuizFeedbackItem } from "@/features/quiz/attempt";
 export type { StoredAttemptResponses } from "@/features/quiz/attempt";
@@ -139,9 +138,12 @@ export async function submitQuizAttempt(
   const stored = (attempt.responses ?? {}) as StoredAttemptResponses;
 
   if (attempt.status === "completed") {
-    const storedAnswers = Array.isArray(stored.answers) ? stored.answers : [];
-    const storedFeedback = Array.isArray(stored.feedback) ? stored.feedback : [];
     const score = attempt.score ?? 0;
+    const xpAwarded = attempt.xp_awarded;
+    const xpAlreadyAwardedToday =
+      typeof stored.xpAlreadyAwardedToday === "boolean"
+        ? stored.xpAlreadyAwardedToday
+        : score > 0 && xpAwarded === 0;
     return {
       attemptId: attempt.id,
       quizId: attempt.quiz_id,
@@ -149,10 +151,10 @@ export async function submitQuizAttempt(
       score,
       totalQuestions: QUIZ_QUESTION_COUNT,
       perfect: score === QUIZ_QUESTION_COUNT,
-      answers: storedAnswers,
-      feedback: storedFeedback,
-      xpAwarded: attempt.xp_awarded,
-      xpAlreadyAwardedToday: false,
+      answers: Array.isArray(stored.answers) ? stored.answers : [],
+      feedback: Array.isArray(stored.feedback) ? stored.feedback : [],
+      xpAwarded,
+      xpAlreadyAwardedToday,
       alreadySubmitted: true,
       progress: await getProgressSummary(supabase, userId, now),
     };
@@ -185,41 +187,64 @@ export async function submitQuizAttempt(
 
   const dayKey = dayKeyAt(now);
   const weekKey = weekKeyAt(now);
-  const award = await grantQuizXp(supabase, {
-    userId,
-    passageId: attempt.passage_id,
-    score,
-    dayKey,
-    weekKey,
-    metadata: { attemptId: attempt.id },
-  });
-
-  const responses: StoredAttemptResponses = { ...stored, answers, feedback };
-  const { error: updateError } = await supabase
-    .from("quiz_attempts")
-    .update({
-      status: "completed",
-      responses,
-      score,
-      xp_awarded: award.awarded,
-      completed_at: now.toISOString(),
-    })
-    .eq("id", attemptId)
-    .eq("user_id", userId);
+  const { data: completedData, error: updateError } = await supabase.rpc(
+    "complete_quiz_attempt",
+    {
+      p_attempt_id: attempt.id,
+      p_user_id: userId,
+      p_answers: answers,
+      p_feedback: feedback,
+      p_score: score,
+      p_xp_points: quizXpAward(score),
+      p_day_key: dayKey,
+      p_week_key: weekKey,
+      p_now: now.toISOString(),
+    }
+  );
   throwDbError(updateError, "complete quiz attempt");
+
+  const completedRow = (Array.isArray(completedData) ? completedData[0] : completedData) as
+    | {
+        outcome?: string;
+        score?: number | null;
+        xp_awarded?: number | null;
+        xp_already_awarded_today?: boolean | null;
+        responses?: unknown;
+        completed_at?: string | null;
+      }
+    | undefined;
+  if (!completedRow) {
+    throw new ApiError(500, "DATABASE_ERROR", "Quiz attempt save nahi ho paya.");
+  }
+  if (completedRow.outcome === "not_found") {
+    throw new ApiError(404, "ATTEMPT_NOT_FOUND", "Yeh quiz attempt nahi mila.");
+  }
+
+  const savedResponses = (completedRow.responses ?? {
+    ...stored,
+    answers,
+    feedback,
+  }) as StoredAttemptResponses;
+  const finalScore = Number(completedRow.score ?? score);
+  const xpAwarded = Number(completedRow.xp_awarded ?? 0);
+  const alreadySubmitted = completedRow.outcome === "already";
+  const xpAlreadyAwardedToday =
+    typeof completedRow.xp_already_awarded_today === "boolean"
+      ? completedRow.xp_already_awarded_today
+      : Boolean(savedResponses.xpAlreadyAwardedToday);
 
   return {
     attemptId: attempt.id,
     quizId: attempt.quiz_id,
     passageId: attempt.passage_id,
-    score,
+    score: finalScore,
     totalQuestions: QUIZ_QUESTION_COUNT,
-    perfect: score === QUIZ_QUESTION_COUNT,
-    answers,
-    feedback,
-    xpAwarded: award.awarded,
-    xpAlreadyAwardedToday: award.duplicate,
-    alreadySubmitted: false,
+    perfect: finalScore === QUIZ_QUESTION_COUNT,
+    answers: Array.isArray(savedResponses.answers) ? savedResponses.answers : answers,
+    feedback: Array.isArray(savedResponses.feedback) ? savedResponses.feedback : feedback,
+    xpAwarded,
+    xpAlreadyAwardedToday,
+    alreadySubmitted,
     progress: await getProgressSummary(supabase, userId, now),
   };
 }

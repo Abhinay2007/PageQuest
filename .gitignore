@@ -14,7 +14,6 @@ next-env.d.ts
 # Docs — committed at end of project, not during the build
 docs/
 AGENTS.md
-README.md
 
 # LICENSE is intentionally NOT ignored
 !LICENSE

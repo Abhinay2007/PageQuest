@@ -18,8 +18,69 @@ export const QUIZ_PROMPT_VERSION = "v2";
 
 export const MAX_PASSAGE_CHARS_FOR_QUIZ = 6000;
 
+export interface QuizPassageExcerpt {
+  text: string;
+  truncated: boolean;
+}
+
+/**
+ * Keep quiz input within the model budget without slicing mid-word/mid-sentence.
+ * Prefers paragraph breaks, then sentence boundaries, then word boundaries.
+ */
+export function selectQuizPassageExcerpt(
+  passageText: string,
+  maxChars: number = MAX_PASSAGE_CHARS_FOR_QUIZ
+): QuizPassageExcerpt {
+  const cleaned = passageText.trim();
+  if (maxChars < 1) {
+    throw new Error("maxChars must be positive");
+  }
+  if (cleaned.length <= maxChars) {
+    return { text: cleaned, truncated: false };
+  }
+
+  const prefix = cleaned.slice(0, maxChars);
+  const minPreferredBreak = Math.floor(maxChars * 0.5);
+
+  const paragraphBreak = prefix.lastIndexOf("\n\n");
+  if (paragraphBreak >= minPreferredBreak) {
+    const text = prefix.slice(0, paragraphBreak).trimEnd();
+    if (text) return { text, truncated: true };
+  }
+
+  let sentenceEnd = -1;
+  const sentencePattern = /[.!?।॥…](?=\s)/g;
+  for (const match of prefix.matchAll(sentencePattern)) {
+    const end = (match.index ?? 0) + match[0].length;
+    if (end >= minPreferredBreak) sentenceEnd = Math.max(sentenceEnd, end);
+  }
+  if (sentenceEnd > 0) {
+    const text = prefix.slice(0, sentenceEnd).trimEnd();
+    if (text) return { text, truncated: true };
+  }
+
+  const lastBreak = (minIndex: number): number => {
+    for (let i = prefix.length - 1; i >= minIndex; i--) {
+      if (/\s/.test(prefix[i])) return i;
+    }
+    return -1;
+  };
+  const preferredSpace = lastBreak(minPreferredBreak);
+  const anySpace = preferredSpace >= 0 ? preferredSpace : lastBreak(0);
+  if (anySpace > 0) {
+    const text = prefix.slice(0, anySpace).trimEnd();
+    if (text) return { text, truncated: true };
+  }
+
+  return { text: prefix.trimEnd(), truncated: true };
+}
+
 function buildPrompt(passageText: string, language: Lang): string {
   const languageName = languagePromptName(language);
+  const excerpt = selectQuizPassageExcerpt(passageText);
+  const passageHeading = excerpt.truncated
+    ? "Passage excerpt (only this excerpt is provided; base every question strictly on it and never ask about parts outside it):"
+    : "Passage:";
   return `You are the quiz master for PageQuest, a reading app for Indian students.
 Create exactly 3 multiple-choice comprehension questions based ONLY on the passage below, written in ${languageName}.
 
@@ -40,9 +101,9 @@ Required shape (the "questions" value is a JSON array of exactly 3 separate obje
   ]
 }
 
-Passage:
+${passageHeading}
 """
-${passageText.slice(0, MAX_PASSAGE_CHARS_FOR_QUIZ)}
+${excerpt.text}
 """`;
 }
 

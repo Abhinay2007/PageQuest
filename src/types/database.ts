@@ -22,7 +22,7 @@ export interface ReadingSessionRow {
   started_at: string;
   completed_at: string | null;
   active_seconds: number | null;
-  status: "active" | "completed";
+  status: "active" | "completed" | "abandoned";
   created_at: string;
 }
 
@@ -95,6 +95,7 @@ export interface DocumentParseJobRow {
   status: "pending" | "running" | "completed" | "partially_completed" | "failed" | "rejected";
   passage_id: string | null;
   error_message: string | null;
+  parsed_text: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -115,6 +116,7 @@ export interface ChallengeRow {
   creator_score: number;
   invitee_id: string | null;
   invitee_score: number | null;
+  invitee_attempt_id: string | null;
   expires_at: string;
   created_at: string;
 }

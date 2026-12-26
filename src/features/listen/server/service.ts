@@ -10,7 +10,6 @@ import {
 import { ApiError } from "@/lib/api/errors";
 import { translationCacheKey, ttsCacheKey } from "@/lib/cache/keys";
 import { singleflight } from "@/lib/cache/singleflight";
-import { getSarvamEnv } from "@/lib/env";
 import { BULBUL_MAX_CHARS, BULBUL_MODEL, synthesizeSpeech } from "@/lib/sarvam/bulbul";
 import { MAYURA_MAX_CHARS, MAYURA_MODEL } from "@/lib/sarvam/translate";
 import { translateConversational } from "@/lib/sarvam/mayura";
@@ -111,7 +110,6 @@ async function getOrCreateTranslation(
   }
 
   const chunks = splitIntoChunks(input.text, MAYURA_MAX_CHARS);
-  await consumeAiQuota(supabase, userId, "translate", { amount: chunks.length, now });
 
   const result = await singleflight(`translation:${hash}`, async () => {
     const repeatedCached = await lookupTranslation(supabase, hash);
@@ -119,6 +117,7 @@ async function getOrCreateTranslation(
       return { text: repeatedCached, cached: true };
     }
 
+    await consumeAiQuota(supabase, userId, "translate", { amount: chunks.length, now });
     // Mayura handles Indic→Indic and English↔Indian languages cleanly for
     // every supported language (sarvam-translate:v1 proved unreliable live).
     const translatedChunks = await Promise.all(
@@ -181,7 +180,9 @@ async function lookupAudioCache(
  */
 function speakerForLanguage(lang: Lang): string {
   if (lang === DEFAULT_LANG) {
-    return getSarvamEnv().SARVAM_TTS_SPEAKER;
+    // Read the optional override without requiring the API key so cached audio
+    // still resolves when SARVAM_API_KEY is missing.
+    return process.env.SARVAM_TTS_SPEAKER?.trim() || languageSpeaker(lang);
   }
   return languageSpeaker(lang);
 }
@@ -228,7 +229,6 @@ async function getOrCreateSpeech(
     }
   }
 
-  await consumeAiQuota(supabase, userId, "tts", { now });
   const generated = await singleflight(`tts:${hash}`, async () => {
     const repeatedRow = await lookupAudioCache(supabase, hash);
     if (repeatedRow) {
@@ -238,6 +238,7 @@ async function getOrCreateSpeech(
       }
     }
 
+    await consumeAiQuota(supabase, userId, "tts", { now });
     const speech = await synthesizeSpeech(text, {
       languageCode,
       speaker,

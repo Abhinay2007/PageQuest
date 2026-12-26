@@ -5,7 +5,7 @@ import { SarvamError, sarvamRequest } from "./client";
 export const DOCUMENT_PARSE_PATH = "/doc-ai/v1/job/parse";
 /** Default Document AI Parse model; docs say omit `model` to use it. */
 export const SARVAM_VISION_MODEL = "sarvam-vision-v1";
-export const DOCUMENT_AI_MAX_BYTES = 25 * 1024 * 1024;
+export const DOCUMENT_AI_MAX_BYTES = 100 * 1024 * 1024;
 export const DOCUMENT_AI_ALLOWED_EXTENSIONS = [
   "pdf",
   "png",

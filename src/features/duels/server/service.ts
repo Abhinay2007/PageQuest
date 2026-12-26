@@ -3,7 +3,7 @@ import { randomInt } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Lang } from "@/content/passages";
 import { ApiError } from "@/lib/api/errors";
-import { dayKeyAt, QUIZ_QUESTION_COUNT, weekKeyAt } from "@/lib/game";
+import { dayKeyAt, quizXpAward, QUIZ_QUESTION_COUNT, weekKeyAt } from "@/lib/game";
 import { isUniqueViolation, throwDbError } from "@/lib/supabase/errors";
 import { isUuid } from "@/lib/utils/uuid";
 import type { ChallengeRow, ProfileRow, QuizAttemptRow } from "@/types/database";
@@ -19,7 +19,6 @@ import {
 } from "@/features/quiz/questions";
 import { loadQuizRow } from "@/features/quiz/server/quiz-bank";
 import { getProgressSummary, type ProgressSummary } from "@/features/progress/server/service";
-import { grantQuizXp } from "@/features/rewards/server/grants";
 import {
   resolvePassageForChallenge,
   resolvePassageForUser,
@@ -210,7 +209,7 @@ export interface ChallengePayload {
 /** Load a challenge for any signed-in viewer (creator, invitee or a friend opening the link). */
 export async function getChallenge(
   supabase: SupabaseClient,
-  viewerId: string,
+  viewerId: string | null,
   rawCode: string,
   now: Date = new Date()
 ): Promise<ChallengePayload> {
@@ -226,12 +225,16 @@ export async function getChallenge(
   }
 
   const viewerRole: ChallengeViewerRole =
-    viewerId === challenge.creator_id
-      ? "creator"
-      : challenge.invitee_id === viewerId
-        ? "invitee"
-        : "guest";
-  const canPlay = status === "open" && viewerRole !== "creator";
+    viewerId === null
+      ? "guest"
+      : viewerId === challenge.creator_id
+        ? "creator"
+        : challenge.invitee_id === viewerId
+          ? "invitee"
+          : "guest";
+  // Anonymous link previews can see the challenge card/passage, but only a
+  // signed-in player can start the quiz and submit.
+  const canPlay = viewerId !== null && status === "open" && viewerRole !== "creator";
   const inviteeId = challenge.invitee_id;
   const inviteeScore = challenge.invitee_score;
 
@@ -307,6 +310,43 @@ export interface SubmitChallengeResult {
   progress: ProgressSummary;
 }
 
+interface RepeatSubmitOverride {
+  responses?: unknown;
+  xpAwarded?: number;
+  xpAlreadyAwardedToday?: boolean;
+}
+
+async function loadChallengeAttempt(
+  supabase: SupabaseClient,
+  userId: string,
+  challenge: ChallengeRow
+): Promise<QuizAttemptRow | null> {
+  if (challenge.invitee_attempt_id) {
+    const { data, error } = await supabase
+      .from("quiz_attempts")
+      .select("*")
+      .eq("id", challenge.invitee_attempt_id)
+      .eq("user_id", userId)
+      .maybeSingle();
+    throwDbError(error, "load challenge attempt");
+    return (data as QuizAttemptRow | null) ?? null;
+  }
+
+  // Legacy challenge rows created before invitee_attempt_id was recorded.
+  const { data, error } = await supabase
+    .from("quiz_attempts")
+    .select("*")
+    .eq("user_id", userId)
+    .eq("quiz_id", challenge.quiz_id)
+    .eq("passage_id", challenge.passage_id)
+    .eq("status", "completed")
+    .order("completed_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  throwDbError(error, "load legacy challenge attempt");
+  return (data as QuizAttemptRow | null) ?? null;
+}
+
 async function buildRepeatSubmitResult(
   supabase: SupabaseClient,
   userId: string,
@@ -314,21 +354,15 @@ async function buildRepeatSubmitResult(
   challenge: ChallengeRow,
   questions: QuizQuestion[],
   fallbackAnswers: number[],
-  now: Date
+  now: Date,
+  override: RepeatSubmitOverride = {}
 ): Promise<SubmitChallengeResult> {
-  const { data: attemptData, error: attemptError } = await supabase
-    .from("quiz_attempts")
-    .select("*")
-    .eq("user_id", userId)
-    .eq("quiz_id", challenge.quiz_id)
-    .eq("status", "completed")
-    .order("completed_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  throwDbError(attemptError, "load challenge attempt");
-  const attempt = attemptData as QuizAttemptRow | null;
+  const attempt =
+    override.responses === undefined
+      ? await loadChallengeAttempt(supabase, userId, challenge)
+      : null;
 
-  const stored = (attempt?.responses ?? {}) as StoredAttemptResponses;
+  const stored = (override.responses ?? attempt?.responses ?? {}) as StoredAttemptResponses;
   const storedAnswers = Array.isArray(stored.answers)
     ? stored.answers.filter((value): value is number => typeof value === "number")
     : [];
@@ -339,11 +373,18 @@ async function buildRepeatSubmitResult(
       ? stored.feedback
       : scoreChoiceAnswers(questions, answers).feedback;
 
-  const score = Number(challenge.invitee_score ?? 0);
+  const score = Number(challenge.invitee_score ?? attempt?.score ?? 0);
   const creatorProfile = await loadPersonProfile(supabase, challenge.creator_id);
   if (!creatorProfile) {
     throw new ApiError(404, "CHALLENGE_NOT_FOUND", "Yeh challenge nahi mila.");
   }
+
+  const xpAwarded = override.xpAwarded ?? Number(attempt?.xp_awarded ?? 0);
+  const xpAlreadyAwardedToday =
+    override.xpAlreadyAwardedToday ??
+    (typeof stored.xpAlreadyAwardedToday === "boolean"
+      ? stored.xpAlreadyAwardedToday
+      : score > 0 && xpAwarded === 0);
 
   return {
     code: challenge.code,
@@ -356,8 +397,8 @@ async function buildRepeatSubmitResult(
     perfect: score === QUIZ_QUESTION_COUNT,
     answers,
     feedback,
-    xpAwarded: Number(attempt?.xp_awarded ?? 0),
-    xpAlreadyAwardedToday: false,
+    xpAwarded,
+    xpAlreadyAwardedToday,
     alreadySubmitted: true,
     progress: await getProgressSummary(supabase, userId, now),
   };
@@ -417,63 +458,85 @@ export async function submitChallenge(
   }
 
   const { feedback, score } = scoreChoiceAnswers(questions, answers);
-
-  // Claim the challenge atomically: only the first submitter wins the slot.
-  const { data: claimedData, error: claimError } = await supabase
-    .from("challenges")
-    .update({ invitee_id: userId, invitee_score: score })
-    .eq("code", code)
-    .is("invitee_id", null)
-    .is("invitee_score", null)
-    .select("*")
-    .maybeSingle();
-  throwDbError(claimError, "claim challenge");
-
-  if (!claimedData) {
-    const { challenge: latest } = await loadChallengeByCode(supabase, code);
-    if (latest.invitee_id === userId && latest.invitee_score !== null) {
-      return buildRepeatSubmitResult(
-        supabase,
-        userId,
-        viewerProfile,
-        latest,
-        questions,
-        answers,
-        now
-      );
-    }
-    throw new ApiError(409, "CHALLENGE_TAKEN", "Yeh challenge kisi aur dost ne pehle hi poora kar liya.");
-  }
-
   const dayKey = dayKeyAt(now);
   const weekKey = weekKeyAt(now);
-  const award = await grantQuizXp(supabase, {
-    userId,
-    passageId: challenge.passage_id,
-    score,
-    dayKey,
-    weekKey,
-    metadata: { source: "challenge", code },
-  });
 
-  const responses: StoredAttemptResponses = { answers, feedback };
-  const { error: insertError } = await supabase.from("quiz_attempts").insert({
-    user_id: userId,
-    quiz_id: challenge.quiz_id,
-    passage_id: challenge.passage_id,
-    status: "completed",
-    responses,
-    score,
-    xp_awarded: award.awarded,
-    started_at: now.toISOString(),
-    completed_at: now.toISOString(),
-  });
-  throwDbError(insertError, "save challenge quiz attempt");
+  // Claim the challenge, save the invitee's attempt and award once-per-day
+  // quiz XP atomically. Concurrent submits cannot both claim the slot or
+  // double-award XP.
+  const { data: submittedData, error: submitError } = await supabase.rpc(
+    "submit_challenge_attempt",
+    {
+      p_code: code,
+      p_user_id: userId,
+      p_answers: answers,
+      p_feedback: feedback,
+      p_score: score,
+      p_xp_points: quizXpAward(score),
+      p_day_key: dayKey,
+      p_week_key: weekKey,
+      p_now: now.toISOString(),
+    }
+  );
+  throwDbError(submitError, "submit challenge attempt");
+
+  const submitted = (Array.isArray(submittedData) ? submittedData[0] : submittedData) as
+    | {
+        outcome?: string;
+        attempt_id?: string | null;
+        xp_awarded?: number | string | null;
+        xp_already_awarded_today?: boolean | null;
+        responses?: unknown;
+      }
+    | undefined;
+  if (!submitted?.outcome) {
+    throw new ApiError(500, "DATABASE_ERROR", "Challenge save nahi ho paya.");
+  }
+
+  if (submitted.outcome === "not_found") {
+    throw new ApiError(404, "CHALLENGE_NOT_FOUND", "Yeh challenge nahi mila.");
+  }
+  if (submitted.outcome === "self") {
+    throw new ApiError(403, "SELF_CHALLENGE", "Apni hi challenge me nahi khel sakte — dost ko link bhejo.");
+  }
+  if (submitted.outcome === "taken") {
+    throw new ApiError(409, "CHALLENGE_TAKEN", "Yeh challenge kisi aur dost ne pehle hi poora kar liya.");
+  }
+  if (submitted.outcome === "expired") {
+    throw new ApiError(410, "CHALLENGE_EXPIRED", "Yeh challenge expire ho chuka hai — naya challenge banao.");
+  }
+
+  if (submitted.outcome === "already") {
+    const { challenge: latest } = await loadChallengeByCode(supabase, code);
+    return buildRepeatSubmitResult(
+      supabase,
+      userId,
+      viewerProfile,
+      latest,
+      questions,
+      answers,
+      now,
+      {
+        responses: submitted.responses,
+        xpAwarded: Number(submitted.xp_awarded ?? 0),
+        xpAlreadyAwardedToday: Boolean(submitted.xp_already_awarded_today),
+      }
+    );
+  }
+
+  if (submitted.outcome !== "created") {
+    throw new ApiError(500, "DATABASE_ERROR", "Challenge save nahi ho paya.");
+  }
 
   const creatorProfile = await loadPersonProfile(supabase, challenge.creator_id);
   if (!creatorProfile) {
     throw new ApiError(404, "CHALLENGE_NOT_FOUND", "Yeh challenge nahi mila.");
   }
+
+  const savedResponses = (submitted.responses ?? { answers, feedback }) as StoredAttemptResponses;
+  const savedAnswers = Array.isArray(savedResponses.answers)
+    ? savedResponses.answers.filter((value): value is number => typeof value === "number")
+    : answers;
 
   return {
     code,
@@ -484,10 +547,10 @@ export async function submitChallenge(
     score,
     totalQuestions: QUIZ_QUESTION_COUNT,
     perfect: score === QUIZ_QUESTION_COUNT,
-    answers,
+    answers: savedAnswers,
     feedback,
-    xpAwarded: award.awarded,
-    xpAlreadyAwardedToday: award.duplicate,
+    xpAwarded: Number(submitted.xp_awarded ?? 0),
+    xpAlreadyAwardedToday: Boolean(submitted.xp_already_awarded_today),
     alreadySubmitted: false,
     progress: await getProgressSummary(supabase, userId, now),
   };

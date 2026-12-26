@@ -32,6 +32,38 @@ export const AI_DAILY_LIMITS: Record<AiQuotaKind, number> = {
   embed: 60,
 };
 
+/**
+ * Non-mutating preflight check for callers that must validate a chargeable
+ * upstream request before consuming quota. `consumeAiQuota` remains the atomic
+ * enforcement point.
+ */
+export async function assertAiQuotaAvailable(
+  supabase: SupabaseClient,
+  userId: string,
+  kind: AiQuotaKind,
+  options: { amount?: number; now?: Date } = {}
+): Promise<void> {
+  const amount = Math.max(1, Math.trunc(options.amount ?? 1));
+  const limit = AI_DAILY_LIMITS[kind];
+  const dayKey = dayKeyAt(options.now ?? new Date());
+  const { data, error } = await supabase
+    .from("ai_usage")
+    .select("request_count")
+    .eq("user_id", userId)
+    .eq("day_key", dayKey)
+    .eq("kind", kind)
+    .maybeSingle();
+  throwDbError(error, `check AI quota (${kind})`);
+  const used = Number(data?.request_count ?? 0);
+  if (amount > limit || used + amount > limit) {
+    throw new ApiError(
+      429,
+      "AI_DAILY_LIMIT",
+      "Aaj ki AI limit khatam ho gayi — kal phir try karo."
+    );
+  }
+}
+
 export async function consumeAiQuota(
   supabase: SupabaseClient,
   userId: string,

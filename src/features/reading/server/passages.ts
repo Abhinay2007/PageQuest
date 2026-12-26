@@ -13,6 +13,7 @@ export interface ResolvedPassage {
   lang: Lang;
   paragraphs: string[];
   bookId?: string;
+  funFact: string | null;
   estMinutes: number;
   source: "curated" | "custom";
 }
@@ -29,6 +30,7 @@ function toCustomPassage(row: CustomPassageRow): ResolvedPassage {
     title: row.title,
     lang: row.lang,
     paragraphs,
+    funFact: null,
     estMinutes: estimatePassageMinutes(paragraphs),
     source: "custom",
   };
@@ -41,9 +43,41 @@ function toCuratedPassage(curated: NonNullable<ReturnType<typeof passageById>>):
     lang: curated.lang,
     paragraphs: curated.paragraphs,
     bookId: curated.bookId,
+    funFact: curated.funFact,
     estMinutes: curated.estMinutes,
     source: "curated",
   };
+}
+
+async function hasChallengeAccessToCustomPassage(
+  supabase: SupabaseClient,
+  userId: string,
+  passageId: string,
+  ownerId: string
+): Promise<boolean> {
+  const nowIso = new Date().toISOString();
+  const [invited, open] = await Promise.all([
+    supabase
+      .from("challenges")
+      .select("code")
+      .eq("passage_id", passageId)
+      .eq("creator_id", ownerId)
+      .eq("invitee_id", userId)
+      .limit(1)
+      .maybeSingle(),
+    supabase
+      .from("challenges")
+      .select("code")
+      .eq("passage_id", passageId)
+      .eq("creator_id", ownerId)
+      .is("invitee_id", null)
+      .gt("expires_at", nowIso)
+      .limit(1)
+      .maybeSingle(),
+  ]);
+  throwDbError(invited.error, "check challenge access");
+  throwDbError(open.error, "check open challenge access");
+  return Boolean(invited.data || open.data);
 }
 
 export async function resolvePassageForUser(
@@ -61,13 +95,26 @@ export async function resolvePassageForUser(
     .from("custom_passages")
     .select("*")
     .eq("id", passageId)
-    .eq("user_id", userId)
     .maybeSingle();
   throwDbError(error, "load custom passage");
   if (!data) {
     throw new ApiError(404, "PASSAGE_NOT_FOUND", "Yeh passage nahi mila.");
   }
-  return toCustomPassage(data as CustomPassageRow);
+  const row = data as CustomPassageRow;
+  if (row.user_id !== userId) {
+    // A shared challenge grants access to the creator's custom passage while
+    // it is open (or after this user has become its invitee).
+    const allowed = await hasChallengeAccessToCustomPassage(
+      supabase,
+      userId,
+      passageId,
+      row.user_id
+    );
+    if (!allowed) {
+      throw new ApiError(404, "PASSAGE_NOT_FOUND", "Yeh passage nahi mila.");
+    }
+  }
+  return toCustomPassage(row);
 }
 
 /**
